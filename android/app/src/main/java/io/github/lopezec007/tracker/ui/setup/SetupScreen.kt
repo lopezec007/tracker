@@ -1,10 +1,26 @@
 // First-run screen (also reached from Settings > Server > Change…): the
-// server address, a reachability probe against it (which must answer like a
-// tracker server with an identity, README "Server identity"), and the
-// display name. The address is the only host the app ever talks to (README
-// "Network policy"). Finish pins the identity the probe saw.
+// display name, and one of two ways to say where the tracker is:
+//
+//   Connect with Burrow   the Burrow app on this phone gives the address
+//                         (the tracker behind the portal) and the token,
+//                         and the phone reports as whoever is signed in
+//                         there. Nothing is typed; the user is asked once,
+//                         in Burrow, whether to let Tracker in.
+//   By hand               the address of the tracker's own port, where that
+//                         is still open (plain HTTP, no login), and a
+//                         reachability probe against it, which must answer
+//                         like a tracker server with an identity (README
+//                         "Server identity"). Finish pins the identity the
+//                         probe saw.
+//
+// Either way the address is the only host the app ever talks to (README
+// "Network policy").
 package io.github.lopezec007.tracker.ui.setup
 
+import android.app.Activity
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,10 +39,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +58,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.lopezec007.burrow.client.BurrowSession
 import io.github.lopezec007.tracker.data.api.TrackerApi
 import io.github.lopezec007.tracker.data.sync.ServerIdentity
 import io.github.lopezec007.tracker.prefs.AppPrefs
@@ -63,6 +82,17 @@ private sealed class Probe {
     data class Found(val version: String, val serverId: String) : Probe()
 }
 
+/** Where "Connect with Burrow" stands. */
+private sealed class Link {
+    object Idle : Link()
+    object Asking : Link()
+    /** The Burrow app is not on the phone. */
+    object NotInstalled : Link()
+    /** The user came back from Burrow without having let Tracker in. */
+    object Declined : Link()
+    data class Failed(val message: String) : Link()
+}
+
 /** The stored base URL as something short to type: no "http://", no trailing slash. */
 private fun displayAddress(stored: String): String =
     stored.trim().trimEnd('/').removePrefix("http://")
@@ -73,13 +103,52 @@ fun SetupScreen(vm: TrackerViewModel, onDone: () -> Unit) {
     val p = prefs ?: return
     val scope = rememberCoroutineScope()
 
-    var address by remember { mutableStateOf(displayAddress(p.serverUrl)) }
+    // The form starts from what was typed before; what Burrow gave is not
+    // something to type.
+    var address by remember { mutableStateOf(if (p.viaBurrow) "" else displayAddress(p.serverUrl)) }
     var name by remember { mutableStateOf(p.name) }
     var parseError by remember { mutableStateOf<String?>(null) }
     var url by remember { mutableStateOf<HttpUrl?>(null) }
     var probe by remember { mutableStateOf<Probe>(Probe.Idle) }
 
     val nameOk = AppPrefs.cleanName(name).isNotBlank()
+
+    var link by remember { mutableStateOf<Link>(Link.Idle) }
+    // By hand is folded away until asked for, unless that is how the app is set up now.
+    var byHand by remember { mutableStateOf(p.serverUrl.isNotBlank() && !p.viaBurrow) }
+
+    /**
+     * Asks Burrow. When it has nobody signed in, or has not been told to
+     * let Tracker in, its own screen is opened for that with [open]; null
+     * once that has been done: coming back from it without a yes is the
+     * user's no.
+     */
+    fun askBurrow(open: ((Intent) -> Unit)?) {
+        link = Link.Asking
+        scope.launch {
+            link = when (val s = vm.connectBurrow(name)) {
+                is BurrowSession.Ok -> {
+                    onDone()
+                    Link.Idle
+                }
+                BurrowSession.NotInstalled -> Link.NotInstalled
+                BurrowSession.SignedOut, BurrowSession.NotConnected -> {
+                    val intent = if (open != null) vm.burrowConnectIntent() else null
+                    if (intent != null && open != null) {
+                        open(intent)
+                        Link.Asking
+                    } else {
+                        Link.Declined
+                    }
+                }
+                is BurrowSession.Error -> Link.Failed(s.message)
+            }
+        }
+    }
+    // Started for a result: that is how Burrow knows which app is asking.
+    val burrowScreen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) askBurrow(null) else link = Link.Declined
+    }
 
     fun connect() {
         val parsed = TrackerApi.parseBaseUrl(address)
@@ -134,7 +203,75 @@ fun SetupScreen(vm: TrackerViewModel, onDone: () -> Unit) {
             Text("Tracker", style = MaterialTheme.typography.headlineMedium)
             Spacer(Modifier.height(8.dp))
             Text(
-                "Enter the address of your tracker server. Examples: 10.8.0.1:8081 or tracker.lan:8081",
+                if (p.viaBurrow) {
+                    "Connected through Burrow" + (if (p.burrowUser.isNotBlank()) " as ${p.burrowUser}" else "") +
+                        ". Connecting again takes over whoever is signed in there now."
+                } else {
+                    "The Burrow app on this phone knows where your tracker is and who you are. " +
+                        "Sign in there once, and there is no address to type here."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(16.dp))
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it.take(AppPrefs.NAME_MAX) },
+                label = { Text("Your name") },
+                singleLine = true,
+                supportingText = {
+                    Text(
+                        "The label of this phone on everyone's map. It can be changed later; the phone keeps its identity. " +
+                            "Left empty, Burrow's name for you is used.",
+                    )
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Done),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = { askBurrow { burrowScreen.launch(it) } },
+                enabled = link != Link.Asking && probe !is Probe.Running,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(if (p.viaBurrow) "Connect with Burrow again" else "Connect with Burrow") }
+            when (val l = link) {
+                Link.Idle -> {}
+                Link.Asking -> {
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.width(20.dp).height(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Asking Burrow…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                else -> {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        when (l) {
+                            Link.NotInstalled -> "The Burrow app is not on this phone. Install it and sign in there, or set the server up by hand below."
+                            Link.Declined -> "Burrow did not let Tracker in. Connect again and choose Allow there, or set the server up by hand below."
+                            is Link.Failed -> "Burrow could not say just now: ${l.message}"
+                            else -> ""
+                        },
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+            HorizontalDivider()
+            if (!byHand) {
+                Spacer(Modifier.height(4.dp))
+                TextButton(onClick = { byHand = true }) { Text("Set the server up by hand instead") }
+                return@Column
+            }
+            Spacer(Modifier.height(16.dp))
+            Text("By hand", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "For a tracker whose own port is still open (no login): enter its address. " +
+                    "Examples: 10.8.0.1:8081 or tracker.lan:8081",
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
             )
@@ -151,26 +288,16 @@ fun SetupScreen(vm: TrackerViewModel, onDone: () -> Unit) {
                 singleLine = true,
                 isError = parseError != null,
                 supportingText = { Text(parseError ?: "The app only ever talks to this address.") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
-                enabled = probe !is Probe.Running,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it.take(AppPrefs.NAME_MAX) },
-                label = { Text("Your name") },
-                singleLine = true,
-                supportingText = { Text("The label of this phone on everyone's map. It can be changed later; the phone keeps its identity.") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Go),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(onGo = { connect() }),
+                enabled = probe !is Probe.Running && link != Link.Asking,
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(12.dp))
 
             when (val s = probe) {
                 Probe.Idle -> {
-                    Button(onClick = { connect() }, enabled = address.isNotBlank()) { Text("Connect") }
+                    OutlinedButton(onClick = { connect() }, enabled = address.isNotBlank() && link != Link.Asking) { Text("Connect") }
                 }
                 Probe.Running -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {

@@ -6,7 +6,9 @@
 # deploy/install.sh there): it does the HTTPS and the logging in for the web
 # UI, holds the database Tracker's tables are a schema of, and supplies the
 # functions this script is made of (/usr/local/lib/burrow/install-lib.sh).
-# The phones do not go through it: they keep reporting to Tracker's own port.
+# The phones come in through it too (the Android app is signed in through the
+# Burrow app); Tracker's own port stays open for those not yet connected,
+# until TRACKER_ADDR=off closes it.
 #
 # Usage (as root):
 #   deploy/install.sh                 # build with the local Go toolchain (as the checkout's owner, into dist/tracker)
@@ -203,8 +205,14 @@ socket=$(burrow_conf_get "$BURROW_APPS_DIR/$NAME.conf" SOCKET)
 
 echo
 echo "$("$BIN_DST" -version) is running, behind Burrow."
-echo "  Phones:    http://$(url_host "$addr"):${addr##*:}/   (the phones' API, TRACKER_ADDR: plain HTTP, no login;"
-echo "             keep it on the private network. The phones do not go through the portal.)"
+echo "  Phones:    through the portal: the Android app connects with the Burrow app on the phone (Burrow 0.6.0 or later)"
+if [[ "$addr" == off ]]; then
+    echo "             (their own port is closed: TRACKER_ADDR=off)"
+else
+    echo "             Their own port, http://$(url_host "$addr"):${addr##*:}/ (TRACKER_ADDR: plain HTTP, no login), is still open for"
+    echo "             phones not yet connected: keep it on the private network, and close it with TRACKER_ADDR=off"
+    echo "             in $ENV_DST once none is left."
+fi
 echo "  Web UI:    $url/tracker/   (or the portal's name, if it has one: Tracker is on its launcher)"
 echo "             log in at the portal, with Burrow's users; everyone who can log in sees every entity"
 echo "             and can delete history"

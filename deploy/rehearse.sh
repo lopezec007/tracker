@@ -42,6 +42,10 @@
 #       what was deleted), tracker.env converted with the port carried over,
 #       the 0.1.0 binary kept but not as the fallback;
 #    6. deploy/install.sh a second time: nothing moves, nothing is lost;
+#       then a phone signed in as the Burrow app does it (a device token and
+#       a token for Tracker from the portal): it reports through the portal
+#       as its user, and goes on doing so with the phones' own port closed
+#       (TRACKER_ADDR=off);
 #    7. a file never moved, and a schema with data: the installer will not
 #       choose;
 #    8. the way back to 0.1.0 (uninstall.sh, the old tracker.env, the 0.1.0
@@ -444,7 +448,8 @@ has "and how to delete it, 0.1's own copy too" "$out" "sudo rm -f $DBF $DBF-wal(
 has "and the copies in the backups" "$out" "sudo sh -c 'rm -f $BACKUPS/tracker-pre-burrow-\\*'"
 has "it keeps the $OV binary aside" "$out" "kept the binary from before, tracker $OV, as /usr/local/bin/tracker\\.pre-burrow"
 has "it reports the new version" "$out" "^tracker $NVRE .* is running, behind Burrow"
-has "the phones' address" "$out" "Phones: +http://127\\.0\\.0\\.1:$TPORT/"
+has "the phones' way in: the portal" "$out" "Phones: +through the portal: the Android app connects with the Burrow app"
+has "and their own port, still open" "$out" "Their own port, http://127\\.0\\.0\\.1:$TPORT/ .*is still open"
 has "the web UI's" "$out" "Web UI: +https://127\\.0\\.0\\.1:$PORT/tracker/"
 has "and the old file, until it is deleted" "$out" "Old data: +$DBF, Tracker 0\\.1's SQLite file, is kept"
 hasnt "the import's file names are the real file's, not the scratch copy's" "$out" '/var/tmp/tracker-move'
@@ -557,6 +562,51 @@ is "tracker.env is untouched" "$(sha <"$ENVF")" "$env_now"
 has "the $OV binary is still kept" "$(/usr/local/bin/tracker.pre-burrow -version 2>&1)" "^tracker $OV "
 ck "the same binary again leaves no .prev" test ! -e /usr/local/bin/tracker.prev
 is "Tracker is on the launcher" "$(on_launcher)" "[('Tracker', '/tracker/', True)]"
+
+# ------------------------------------------------------------------ 6b. the phones through the portal
+step "6b. a phone signed in through the Burrow app; then the phones' own port closed"
+login
+# What the Burrow app does: signs the phone in, and asks for a token for Tracker.
+dev=$(curl -sk -X POST "$P/api/auth/device" -H 'Content-Type: application/json' -d "{\"user_id\":$ADMIN_ID,\"password\":\"$PASSWORD\",\"name\":\"Rehearsal phone\"}" | J "d['token']")
+has "the portal signs a phone in" "$dev" '^bd_'
+tok=$(curl -sk -X POST "$P/api/device/tokens" -H "Authorization: Bearer $dev" -H 'Content-Type: application/json' -d '{"app":"tracker"}' | J "d['token']")
+has "and gives it a token for Tracker" "$tok" '^ba_'
+# through METHOD PATH [JSON]: as the Android app, through the portal
+through() { curl -sk -X "$1" "$P/tracker$2" -H "Authorization: Bearer $tok" ${3:+-H 'Content-Type: application/json' -d "$3"}; }
+is "the tracker behind the portal is the one on the phones' port" "$(through GET /api/version | J "(d['app'], d['version'], d['server_id'])")" "('tracker', '$NV', '$SID')"
+is "the phone makes itself known: nobody's yet" "$(through PUT /api/entities/phone-d '{"name":"Robin","source":"phone"}' | J "(d['id'], d['owner_id'])")" "('phone-d', None)"
+is "it says whose it is: the user it is signed in as" "$(through PUT /api/entities/phone-d "{\"owner_id\":$ADMIN_ID}" | J "(d['name'], d['owner_id'])")" "('Robin', $ADMIN_ID)"
+is "it reports" "$(through POST /api/entities/phone-d/fixes '[{"lat":52.1,"lon":4.3}]' | J "d['accepted']")" 1
+is "it sees what the phones' port shows" "$(through GET /api/entities | ids)" "$(phone GET /api/entities | ids)"
+is "its history" "$(through GET '/api/entities/phone-d/fixes?limit=5' | J "len(d)")" 1
+is "without a token" "$(code -X POST "$P/tracker/api/entities/phone-d/fixes" -H 'Content-Type: application/json' -d '[{"lat":1,"lon":2}]')" 401
+is "with one the portal never gave" "$(code "$P/tracker/api/entities" -H 'Authorization: Bearer ba_0000000000000000000000000000000000000000000')" 401
+
+echo "  -- TRACKER_ADDR=off"
+cp -p "$ENVF" "$ENVF.rehearse"
+sed -i 's/^TRACKER_ADDR=.*/TRACKER_ADDR=off/' "$ENVF"
+install_new; rc=$?
+said "deploy/install.sh (the phones' port closed)"
+is "install.sh exits 0" "$rc" 0
+[[ $rc == 0 ]] || { show_log "install.sh, TRACKER_ADDR=off" 60; journalctl -u tracker -n 30; }
+out=$(cat "$LOG")
+has "it says the phones come through the portal" "$out" "Phones: +through the portal"
+has "and that their own port is closed" "$out" 'their own port is closed: TRACKER_ADDR=off'
+hasnt "it names no address for it" "$out" 'Their own port, http'
+hasnt "no warnings" "$out" '^[a-z.-]+: warning:'
+ck "tracker.service is running" systemctl is-active tracker
+ck "the phones' port is closed" closed
+is "Tracker is on the launcher and up" "$(on_launcher)" "[('Tracker', '/tracker/', True)]"
+is "the phone goes on reporting through the portal" "$(through POST /api/entities/phone-d/fixes '[{"lat":52.2,"lon":4.4}]' | J "d['accepted']")" 1
+is "the web UI too" "$(api GET /tracker/api/me | J "d['user']['name']")" Robin
+has "the service's log says the port is closed" "$(journalctl -u tracker -n 20 2>&1)" "the phones' own port is closed \(-addr off\)"
+mv -f "$ENVF.rehearse" "$ENVF"
+systemctl restart tracker
+ck "with tracker.env as it was, the phones' port answers again" wait_for "$T/api/version"
+is "Tracker is on the launcher and up" "$(on_launcher)" "[('Tracker', '/tracker/', True)]"
+is "the rehearsal's phone is deleted again, in the web UI" "$(api DELETE /tracker/api/entities/phone-d | J "d['deleted']")" 2
+is "the rows are what they were" "$(rows)" "$after_move"
+is "tracker.env is what it was" "$(sha <"$ENVF")" "$env_now"
 
 # ------------------------------------------------------------------ 7. will not choose
 step "7. a file never moved, and a schema with data: the installer will not choose"

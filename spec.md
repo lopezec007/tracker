@@ -31,7 +31,11 @@ The Android app must:
   15 minutes, so a stationary device still shows as alive).
 - Offer an option to pause location updating. While paused nothing is
   collected or sent; the notification shows the paused state.
-- Let the user set the server address (host:port, plain HTTP assumed).
+- Sign in through the Burrow app on the phone (added in 0.3.0): it gives
+  the app the tracker's address behind the portal, a token and the signed-in
+  user; the app asks for no password and keeps none. Without it, let the
+  user set the address of the tracker's own port by hand (host:port, plain
+  HTTP assumed).
 - Let the user set their display name. The name is the entity's label on the
   server; the entity's identity is a stable id generated once on the device.
   Renaming updates the same entity everywhere (server and other phones); it
@@ -208,11 +212,17 @@ apps. It must:
 How it fits in:
 - The web UI is behind Burrow's login: it listens on a unix socket that only
   the portal reaches (`-web-addr`, `TRACKER_WEB_ADDR`) and is served by the
-  portal under `/tracker/`. The phones do not go through the portal; their
-  API stays on its own port, unchanged, and cannot delete.
-- An entity can have an owner, one of the portal's users, set in the web UI
-  (a phone reports without logging in, so it starts as nobody's). The owner
-  is information, not access control: every portal user sees and can delete
+  portal under `/tracker/`.
+- The phones come in through the portal too (since 0.3.0): the app, signed
+  in through the Burrow app, uses the same API under `/tracker/` as its
+  user. The port the phones had before (`-addr`, no login, cannot delete)
+  stays open by default for phones not yet connected, and can be closed
+  (`TRACKER_ADDR=off`).
+- An entity can have an owner, one of the portal's users, set in the web UI.
+  A phone connected through Burrow makes its entity its user's when it
+  connects, where it is nobody's; one reporting on the phones' own port
+  logs in nowhere, so its entity starts as nobody's. The owner is
+  information, not access control: every portal user sees and can delete
   everything, as in Burrow's other apps.
 - Who is logged in (name, colour, admin) is read from the portal's users in
   the shared database.
@@ -251,9 +261,9 @@ Burrow's other apps keep theirs:
   must not claim it).
 
 # Misc
-- No auth or encryption is needed for the phones' API; the whole system runs
-  on a private network and VPN (WireGuard). The web UI's login and HTTPS are
-  Burrow's.
+- Login and HTTPS are Burrow's, for the web UI and (since 0.3.0) for the
+  phones. The phones' own port has neither; where it is left open it must
+  stay on a private network and VPN (WireGuard).
 - Scale is tiny: single-digit users, a fix every few minutes each. Correctness
   and simplicity over performance.
 - The server has a web UI (added in 0.2.0; see "Web UI" below).

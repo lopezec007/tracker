@@ -60,6 +60,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.lopezec007.tracker.burrow.BurrowLink
+import io.github.lopezec007.tracker.burrow.BurrowStatus
 import io.github.lopezec007.tracker.data.api.EntityDto
 import io.github.lopezec007.tracker.data.sync.HistoryRange
 import io.github.lopezec007.tracker.data.sync.ServerIdentity
@@ -139,6 +141,11 @@ fun MainScreen(vm: TrackerViewModel, nav: Nav) {
     val askBackground = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permissionsVersion++ }
     val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permissionsVersion++ }
 
+    // Burrow's own screen, to sign in again or let Tracker back in; whatever
+    // was done there, Burrow is asked again afterwards.
+    val burrowStatus by vm.burrowStatus.collectAsStateWithLifecycle()
+    val burrowScreen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { vm.refreshBurrow() }
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
@@ -181,6 +188,7 @@ fun MainScreen(vm: TrackerViewModel, nav: Nav) {
                 lastAccuracy = service.lastAccuracyM,
                 pending = pending,
                 syncPhase = sync.phase,
+                notSignedIn = p.viaBurrow && BurrowLink.problem(burrowStatus) != null,
                 lastSync = sync.lastSuccess ?: p.lastSyncAt,
                 lastSent = sync.lastSentDeviceTime,
                 syncError = sync.lastError,
@@ -189,6 +197,16 @@ fun MainScreen(vm: TrackerViewModel, nav: Nav) {
                 onPause = { vm.setPaused(it) },
                 onSyncNow = { vm.requestSync() },
             )
+
+            if (p.viaBurrow) {
+                BurrowLink.problem(burrowStatus)?.let { problem ->
+                    BurrowCard(
+                        problem = problem,
+                        canOpen = burrowStatus != BurrowStatus.NOT_INSTALLED,
+                        onOpen = { vm.burrowConnectIntent()?.let { burrowScreen.launch(it) } },
+                    )
+                }
+            }
 
             if (sync.phase == SyncPhase.WRONG_SERVER || poll.wrongServer) {
                 WrongServerCard(sync.lastError ?: poll.lastError ?: "a different server answered", pinned = p.pinnedServerId)
@@ -301,7 +319,7 @@ private fun PermissionsCard(
 private fun StatusCard(
     running: Boolean, paused: Boolean, error: String?, provider: String?,
     lastFixAt: Long?, lastFixReason: String?, lastAccuracy: Double?,
-    pending: Int, syncPhase: SyncPhase, lastSync: Long?, lastSent: Long?, syncError: String?, dropped: Int,
+    pending: Int, syncPhase: SyncPhase, notSignedIn: Boolean, lastSync: Long?, lastSent: Long?, syncError: String?, dropped: Int,
     now: Long, onPause: (Boolean) -> Unit, onSyncNow: () -> Unit,
 ) {
     val palette = LocalPalette.current
@@ -334,7 +352,7 @@ private fun StatusCard(
                 when (syncPhase) {
                     SyncPhase.IDLE -> "idle"
                     SyncPhase.SYNCING -> "sending…"
-                    SyncPhase.OFFLINE -> "offline — server not reachable"
+                    SyncPhase.OFFLINE -> if (notSignedIn) "waiting — not signed in" else "offline — server not reachable"
                     SyncPhase.WRONG_SERVER -> "stopped — a different server answered"
                     SyncPhase.NOT_CONFIGURED -> "not configured"
                 },
@@ -387,6 +405,17 @@ private fun OsmAndCard(
                 Spacer(Modifier.width(8.dp))
                 Button(onClick = onOpen, enabled = installed) { Text("Open OsmAnd") }
             }
+        }
+    }
+}
+
+@Composable
+private fun BurrowCard(problem: String, canOpen: Boolean, onOpen: () -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Not signed in", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onErrorContainer, fontWeight = FontWeight.Medium)
+            Text(problem.replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onErrorContainer)
+            if (canOpen) Button(onClick = onOpen) { Text("Open Burrow") }
         }
     }
 }

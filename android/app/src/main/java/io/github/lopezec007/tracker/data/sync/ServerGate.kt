@@ -9,6 +9,7 @@ package io.github.lopezec007.tracker.data.sync
 import io.github.lopezec007.tracker.data.api.ApiException
 import io.github.lopezec007.tracker.data.api.TrackerApi
 import io.github.lopezec007.tracker.data.api.VersionDto
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
@@ -64,8 +65,17 @@ class ServerGate(
         } catch (e: IOException) {
             return GateResult.Offline(e.message ?: "network error")
         } catch (e: ApiException) {
+            // Behind the Burrow portal: it does not know who is asking (the
+            // message says what to do about it), or it answered and the
+            // tracker behind it did not. Either way the queue waits.
+            if (e.isUnauthorized) return GateResult.Offline(e.message ?: "not signed in")
+            if (e.isGatewayError) return GateResult.Offline("the portal answered, but the tracker behind it did not (HTTP ${e.code})")
             // 404/5xx on /api/version: whatever answers there is not a tracker server.
             return GateResult.Offline("${ServerIdentity.NOT_A_TRACKER}: ${e.message}")
+        } catch (e: CancellationException) {
+            // Nobody waits for the answer any more: that says nothing about
+            // the server, and must not stand in for a probe (the reuse above).
+            throw e
         } catch (e: Exception) {
             // Not JSON, or JSON of another shape: not a tracker server either.
             return GateResult.Offline(ServerIdentity.NOT_A_TRACKER)

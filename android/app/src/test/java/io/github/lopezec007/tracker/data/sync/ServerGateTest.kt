@@ -4,7 +4,13 @@
 package io.github.lopezec007.tracker.data.sync
 
 import io.github.lopezec007.tracker.data.api.TrackerApi
+import io.github.lopezec007.tracker.data.api.ApiException
+import io.github.lopezec007.tracker.data.api.Credentials
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -14,6 +20,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ServerGateTest {
     private lateinit var server: MockWebServer
@@ -126,5 +134,54 @@ class ServerGateTest {
     fun notConfiguredIsOffline() = runBlocking {
         val g = ServerGate({ null }, pinned = { "" }, pin = { })
         assertEquals(GateResult.Offline("not configured"), g.check())
+    }
+
+    // ---- behind the Burrow portal
+
+    @Test
+    fun aPortalThatDoesNotKnowWhoIsAskingIsOfflineAndSaysWhatToDo() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse().setResponseCode(401).setBody("""{"error":"not signed in"}""")
+        }
+        // By hand, at the portal's address: no token to send.
+        assertEquals(GateResult.Offline(ApiException.TOKEN_MISSING), gate().check())
+        // Through Burrow, signed out there: its words.
+        api = TrackerApi(
+            TrackerApi.parseBaseUrl(server.url("/tracker/").toString())!!,
+            object : Credentials {
+                override fun token() = ""
+                override fun refusedMessage() = "Burrow has signed this phone out"
+            },
+        )
+        assertEquals(GateResult.Offline("Burrow has signed this phone out"), gate().check())
+        assertEquals("", pinned)
+    }
+
+    @Test
+    fun aPortalWhoseTrackerDoesNotAnswerIsOffline() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse().setResponseCode(502).setBody("""{"error":"tracker is not running"}""")
+        }
+        val r = gate().check()
+        assertTrue(r is GateResult.Offline && "the tracker behind it did not" in r.reason && "502" in r.reason)
+    }
+
+    @Test
+    fun aProbeNobodyWaitsForAnyMoreSaysNothingAboutTheServer() = runBlocking {
+        // The answer comes late; whoever asked is cancelled meanwhile.
+        val slow = AtomicBoolean(true)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val r = MockResponse().setHeader("Content-Type", "application/json").setBody(body())
+                return if (slow.getAndSet(false)) r.setHeadersDelay(700, TimeUnit.MILLISECONDS) else r
+            }
+        }
+        val g = gate()
+        val asking = launch(Dispatchers.Default) { g.check() }
+        delay(200)
+        asking.cancelAndJoin()
+        // At once, well within the time a result is reused: asked afresh, not "no tracker server".
+        val r = g.check()
+        assertTrue("$r", r is GateResult.Ok)
     }
 }

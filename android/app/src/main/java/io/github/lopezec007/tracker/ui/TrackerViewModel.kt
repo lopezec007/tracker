@@ -5,17 +5,23 @@
 package io.github.lopezec007.tracker.ui
 
 import android.content.Context
+import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import io.github.lopezec007.burrow.client.BurrowSession
 import io.github.lopezec007.tracker.Graph
+import io.github.lopezec007.tracker.burrow.BurrowStatus
 import io.github.lopezec007.tracker.data.api.ApiException
 import io.github.lopezec007.tracker.data.api.EntityDto
+import io.github.lopezec007.tracker.data.api.FixedToken
 import io.github.lopezec007.tracker.data.api.TrackerApi
 import io.github.lopezec007.tracker.data.sync.GateResult
 import io.github.lopezec007.tracker.data.sync.HistoryPager
 import io.github.lopezec007.tracker.data.sync.HistoryRange
 import io.github.lopezec007.tracker.data.sync.PollState
+import io.github.lopezec007.tracker.data.sync.ServerIdentity
+import io.github.lopezec007.tracker.data.sync.SyncPhase
 import io.github.lopezec007.tracker.data.sync.SyncState
 import io.github.lopezec007.tracker.location.ServiceStatus
 import io.github.lopezec007.tracker.location.TrackerService
@@ -26,11 +32,14 @@ import io.github.lopezec007.tracker.osmand.PointFormat
 import io.github.lopezec007.tracker.prefs.AppPrefs
 import io.github.lopezec007.tracker.prefs.Prefs
 import io.github.lopezec007.tracker.util.Ages
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
 
 class TrackerViewModel(val graph: Graph) : ViewModel() {
@@ -71,9 +80,10 @@ class TrackerViewModel(val graph: Graph) : ViewModel() {
     // ---- preference setters
 
     /**
-     * Points the app at a server and pins [serverId] as its identity ("" when
-     * it was not reached: the first successful probe pins). A changed address
-     * drops the queue (those fixes belonged to the old server).
+     * Points the app at a server typed in Setup and pins [serverId] as its
+     * identity ("" when it was not reached: the first successful probe
+     * pins); the app is then no longer connected through Burrow. A changed
+     * address drops the queue (those fixes belonged to the old server).
      */
     fun setServer(url: String, serverId: String = "") = viewModelScope.launch {
         val before = prefsStore.current().serverUrl
@@ -90,6 +100,69 @@ class TrackerViewModel(val graph: Graph) : ViewModel() {
         prefsStore.setPinnedServerId("")
         graph.gate.invalidate()
         graph.scheduler.requestNow()
+    }
+
+    // ---- Burrow
+
+    /** What the Burrow app last said when it gave no token (signed out, not let in, gone). */
+    val burrowStatus: StateFlow<BurrowStatus> get() = graph.burrow.status
+
+    /** Burrow's screen that lets this app in; null when the Burrow app is not installed. */
+    fun burrowConnectIntent(): Intent? = graph.burrowApp.connectIntent()
+
+    /**
+     * Asks the Burrow app who is signed in and sets the app up with what it
+     * gives: the address, the token and the user ([name], when one was
+     * typed, is this phone's label; without one it is the user's name).
+     * Returns Burrow's answer; anything but Ok has changed nothing.
+     *
+     * The tracker there is asked which one it is, and pinned. When it is
+     * the one the app already reported to (by hand, on its own port), the
+     * queue goes on to it; when it is another, the queue is dropped, as for
+     * another address typed in Setup. When it cannot be asked just now, the
+     * pin stays as it is and the gate decides once it answers. This phone's
+     * entity is made the user's by the next sync, where it is nobody's.
+     */
+    suspend fun connectBurrow(name: String = ""): BurrowSession {
+        val s = withContext(Dispatchers.IO) { graph.burrowApp.session() }
+        if (s !is BurrowSession.Ok) return s
+        val seen = TrackerApi.parseBaseUrl(s.appUrl)?.let { url ->
+            try {
+                TrackerApi(url, FixedToken(s.token)).probe().takeIf { ServerIdentity.isTracker(it) }?.server_id
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
+        val pinned = prefsStore.current().pinnedServerId
+        if (seen != null && pinned.isNotBlank() && seen != pinned) {
+            graph.syncEngine.reset()
+            graph.poller.reset()
+        }
+        if (AppPrefs.cleanName(name).isNotBlank()) prefsStore.setName(name)
+        if (seen != null) prefsStore.setPinnedServerId(seen)
+        prefsStore.setClaimOwner(true)
+        graph.burrow.take(s)
+        graph.gate.invalidate()
+        graph.scheduler.requestNow()
+        return s
+    }
+
+    /**
+     * Asks the Burrow app again (the app came to the front, or the user was
+     * just there). Another token starts a sync by itself (Graph); when
+     * Burrow says nothing new and the last sync did not get through, it is
+     * tried again now.
+     */
+    fun refreshBurrow() = viewModelScope.launch {
+        val before = prefsStore.current()
+        if (!before.viaBurrow) return@launch
+        graph.burrow.refresh()
+        val after = prefsStore.current()
+        val same = after.serverUrl == before.serverUrl && after.burrowToken == before.burrowToken
+        val stuck = sync.value.let { it.lastError != null || it.phase == SyncPhase.OFFLINE }
+        if (same && stuck) graph.scheduler.requestNow()
     }
 
     fun setName(name: String) = viewModelScope.launch { prefsStore.setName(name) }

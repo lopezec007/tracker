@@ -45,6 +45,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lopezec007.tracker.BuildConfig
+import io.github.lopezec007.tracker.burrow.BurrowLink
 import io.github.lopezec007.tracker.data.sync.ServerIdentity
 import io.github.lopezec007.tracker.osmand.EntityAppearance
 import io.github.lopezec007.tracker.prefs.AppPrefs
@@ -64,6 +65,7 @@ fun SettingsScreen(vm: TrackerViewModel, nav: Nav) {
     val sync by vm.sync.collectAsStateWithLifecycle()
     val poll by vm.poll.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
+    val burrowStatus by vm.burrowStatus.collectAsStateWithLifecycle()
     val me = poll.entities.firstOrNull { it.id == p.entityId }
     var pickIcon by remember { mutableStateOf(false) }
 
@@ -92,6 +94,15 @@ fun SettingsScreen(vm: TrackerViewModel, nav: Nav) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(p.serverUrl.ifBlank { "not set" }, style = MaterialTheme.typography.bodyLarge)
+                    if (p.viaBurrow) {
+                        val problem = BurrowLink.problem(burrowStatus)
+                        Text(
+                            problem?.replaceFirstChar { it.uppercase() }
+                                ?: ("Through Burrow" + if (p.burrowUser.isNotBlank()) ", as ${p.burrowUser}" else ""),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (problem != null) MaterialTheme.colorScheme.error else LocalPalette.current.subtle,
+                        )
+                    }
                     Text(
                         sync.serverVersion?.let { "Tracker $it" } ?: "version unknown (not reached yet)",
                         style = MaterialTheme.typography.bodySmall,
@@ -100,7 +111,10 @@ fun SettingsScreen(vm: TrackerViewModel, nav: Nav) {
                 }
                 OutlinedButton(onClick = { nav.push(Screen.Setup) }) { Text("Change…") }
             }
-            Hint("Changing the address drops any fixes still queued for the old server.")
+            Hint(
+                if (p.viaBurrow) "The address and who this phone reports as come from the Burrow app. Changing to another tracker drops any fixes still queued for the old one."
+                else "Changing the address drops any fixes still queued for the old server.",
+            )
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,

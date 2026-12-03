@@ -3,8 +3,9 @@
 A phone client for the tracker server in the parent directory. Kotlin and
 Jetpack Compose, portrait only, Android 16+ (API 36), built for GrapheneOS
 first: no Google Play Services, no Fused Location Provider from Play, no
-third-party services of any kind. The app talks to the configured server and
-to OsmAnd on the same phone, and to nothing else.
+third-party services of any kind. The app talks to its server, to OsmAnd on
+the same phone and to the Burrow app on the same phone, which signs it in,
+and to nothing else.
 
 ## Build
 
@@ -70,6 +71,45 @@ top-level README); timestamps are RFC 3339 UTC strings, errors are
   most 100 000 fixes are fetched; the user is told when that cap was hit
   (`data/sync/History.kt`, unit tested).
 
+### Signing in
+
+The tracker is an app behind the Burrow portal, and the phone reaches it
+there: `https://<portal>/tracker/`, as a user of the portal. The app does
+not ask for a password and keeps none. The Burrow app on the same phone
+(Burrow's `android/`; its `docs/android.md` is the contract) is where the
+phone is signed in, once, for every app of the suite; Tracker asks it for
+three things: the tracker's address, a token to send with every request,
+and who is signed in.
+
+- **Connect with Burrow** in Setup asks Burrow (`BurrowAuth`, a file copied
+  as it is from Burrow's `android/client`, in its own package). The first
+  time, Burrow's own screen opens and asks whether to let Tracker in
+  (signing in first when nobody is). Nothing is typed in Tracker.
+- What Burrow gave is stored (Prefs) and used as it is: the location service
+  does not ask Burrow per request, and goes on reporting with the Burrow app
+  closed. `burrow/BurrowLink` keeps it in step: it asks Burrow when the app
+  starts, when it comes to the front and when Burrow says its account
+  changed, and takes over another token, user or address at once.
+- A request the portal answers with 401 has Burrow told, once
+  (`invalidate`), and is tried once more with the token it then gives
+  (`RenewOn401`). When Burrow gives none (the phone was signed out, on the
+  phone or from the portal's Devices page, or Tracker's access was taken
+  back in Burrow), nothing is sent any more, the fixes wait in the queue,
+  and Main shows a red "Not signed in" card with a button to Burrow.
+  Signing in again there is all it takes.
+- When the phone connects, its entity is made its Burrow user's on the
+  server, once, where the entity is still nobody's (`SyncEngine`); what the
+  web UI's Data page says after that stays.
+- **By hand** is still there, folded away in Setup: the address of the
+  tracker's own port (plain HTTP, no login), for a server that still has
+  that port open (`TRACKER_ADDR`), or without the Burrow app. An app set up
+  that way before this version goes on as it was until it is connected
+  with Burrow.
+
+Moving from by hand to Burrow keeps the queue: Setup asks the tracker
+behind the portal which one it is, and when it is the pinned one (the same
+server at another address), nothing is dropped.
+
 ### Server identity
 
 The phone may roam onto another LAN where the server's address belongs to
@@ -93,8 +133,12 @@ returns, compared in the pure `ServerIdentity`:
 - The gate reuses a probe result for 5 s and keys it by the API instance,
   so a sync followed by a poll probes once, and a changed address or a
   forgotten pin probes afresh (`invalidate`).
-- Changing the server address in Settings clears the pin (and the queue,
-  as before). **Forget server identity** in Settings drops the pin on
+- Changing the server address by hand in Settings clears the pin (and the
+  queue, as before). Connecting with Burrow pins the tracker it finds
+  behind the portal, and drops the queue only when that is another one
+  than was pinned. An address that changes by itself afterwards (the phone
+  was signed in to another portal in Burrow) changes no pin: the gate
+  decides. **Forget server identity** in Settings drops the pin on
   purpose (the user rebuilt the server's database): the next successful
   probe pins the new id.
 
@@ -108,13 +152,16 @@ a mock.
 
 ### Network policy
 
-The app talks to exactly one host, the server address entered at setup, and
+The app talks to exactly one host, the server it was set up with (the
+portal's address the Burrow app gave, or the address typed in Setup), and
 to nothing else over the network. There is no analytics, crash reporting,
 push, update check or tile fetching (the map is OsmAnd's). Every request goes
-through `TrackerApi`, which is built on the base URL; the network security
-config permits cleartext HTTP because the server speaks plain HTTP (over the
-LAN or through the user's WireGuard tunnel), and that permission is only ever
-used for that one host.
+through `TrackerApi`, which is built on the base URL. Signing in is not the
+app's: the Burrow app does that itself, and the two talk on the phone. The
+portal is HTTPS; the network security config still permits cleartext HTTP
+because the tracker's own port, set up by hand, speaks plain HTTP (over the
+LAN or through the user's WireGuard tunnel), and that permission is only
+ever used for that one host.
 
 Before pushing queued fixes the sync engine probes `GET /api/version` with
 a short timeout through the identity gate. If the server is not reachable
@@ -177,8 +224,9 @@ then a sync run is requested. `data/sync/SyncEngine.sync()`:
    the Main screen; every other fix still goes, in order.
 
 Queued fixes keep their original `device_time`. The queue is persistent
-across app and device restarts; it is only forgotten when the server address
-is changed (those fixes belonged to the old server).
+across app and device restarts; it is only forgotten when the app is pointed
+at another server (those fixes belonged to the old one), never because the
+phone is signed out.
 
 `SyncScheduler` runs the engine right after every new fix (in the app
 scope), schedules a WorkManager retry with a network constraint and backoff
@@ -370,16 +418,18 @@ per-file header. Keep this notice when redistributing.
 
 ### Screens
 
-- **Setup**: server address (host:port, http:// assumed), a reachability
-  probe against it (which must answer like a tracker server with an
-  identity; "Finish" pins it), and the display name. Both are changeable in
-  Settings. "Use anyway" accepts an unreachable address (fixes queue until
-  it can be reached; the first successful probe pins).
+- **Setup**: the display name (left empty, Burrow's name for the user), and
+  "Connect with Burrow". Folded away below it, by hand: server address
+  (host:port, http:// assumed), a reachability probe against it (which must
+  answer like a tracker server with an identity; "Finish" pins it). Both
+  are changeable in Settings. "Use anyway" accepts an unreachable address
+  (fixes queue until it can be reached; the first successful probe pins).
 - **Main**: a permissions card while anything is missing (with why each is
   needed); the tracking card — tracking / paused / stopped with the reason,
   the provider, last fix (age, reason, accuracy), queue length, sync state,
   last sync, the device time of the last fix the server acknowledged, sync
-  errors, the pause switch and "Sync now"; a red "Different server" card
+  errors, the pause switch and "Sync now"; a red "Not signed in" card with
+  "Open Burrow" while Burrow gives no token; a red "Different server" card
   whenever the gate refuses the address; the OsmAnd card — connection
   state, last push, errors, "Push now" and "Open OsmAnd"; the entity list —
   every entity (stale ones included, this phone marked "(you)") with its
@@ -387,7 +437,8 @@ per-file header. Keep this notice when redistributing.
   last fix (green when fresh, orange when stale), and a ⋮ menu with Show
   on map, Go to, History… and Edit icon…, with Refresh and the time of the
   last poll. Outcomes of the actions appear in a snackbar.
-- **Settings**: server (with Change… back to Setup) and its pinned
+- **Settings**: server (through Burrow and as whom, or the address typed;
+  with Change… back to Setup) and its pinned
   identity (with Forget), display name (shows the entity id that stays),
   my icon and colour, update interval, minimum distance, heartbeat, GPS
   only, poll interval, the OsmAnd routing profile for "Go to", about with
@@ -398,7 +449,10 @@ per-file header. Keep this notice when redistributing.
     app/src/main/java/io/github/lopezec007/tracker/
       TrackerApp.kt            Application: builds the dependency graph (Graph), refreshEntities()
       MainActivity.kt          single activity, Compose content, starts the service
-      data/api/                TrackerApi (OkHttp + kotlinx.serialization), wire DTOs
+      burrow/                  BurrowLink: what the Burrow app gives (address, token, user), kept in
+                               step and renewed on a 401; DeviceBurrow, the Burrow app itself
+      data/api/                TrackerApi (OkHttp + kotlinx.serialization; Credentials, the token on
+                               every request), wire DTOs
       data/db/                 Room database: the pending_fixes queue
       data/sync/               ServerIdentity (pure: app/server_id check), ServerGate (probe + pin,
                                gates every request), SyncEngine (the queue), SyncScheduler +
@@ -410,17 +464,20 @@ per-file header. Keep this notice when redistributing.
                                importGpx/hideGpx/removeGpx), PointFormat (pure), PointIcons (marker
                                images for OsmAnd), EntityAppearance (curated icons, palette,
                                validation; pure), GpxBuilder (pure)
-      prefs/                   DataStore: server URL + pinned server id, name, entity id, intervals,
+      prefs/                   DataStore: server URL + pinned server id, what Burrow gave, name, entity id, intervals,
                                paused, GPS only, routing profile
       util/                    Ages: RFC 3339 and "3 min ago"
       ui/theme/                Material 3 theme (dynamic colour off; follows system light/dark)
       ui/nav/                  Screen stack (no Navigation library)
       ui/common/               IconGlyphs (OsmAnd icon name → Material glyph), IconPickerDialog
       ui/setup/  ui/main/  ui/settings/   (ui/main also holds HistorySheet)
+    app/src/main/java/io/github/lopezec007/burrow/client/BurrowAuth.kt
+                                              Burrow's client, copied as it is (replace it whole to update)
     app/src/main/aidl/net/osmand/aidlapi/     OsmAnd's AIDL interface and parcelable declarations
     app/src/main/java/net/osmand/aidlapi/     OsmAnd's Parcelable classes (see NOTICE above)
     app/src/test/java/...                     JUnit 4 tests: SyncEngineTest (Robolectric + Room +
                                               MockWebServer; includes the identity cases),
+                                              BurrowLinkTest (a stand-in Burrow and server),
                                               ServerGateTest, EntityPollerTest, HistoryPagerTest,
                                               TrackerApiTest (MockWebServer), ServerIdentityTest,
                                               GpxBuilderTest, EntityAppearanceTest, ThrottleTest,

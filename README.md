@@ -5,7 +5,9 @@ this small server, which keeps the full history and serves every entity's
 latest fix back to the phones for display in OsmAnd. A web UI, an app in the
 [Burrow](https://github.com/lopezec007/burrow) portal, shows where everyone
 is and has been on an OpenStreetMap map and is where recorded positions are
-deleted. The data is a schema of Burrow's PostgreSQL database. See
+deleted. The phones come in through the portal too: the app gets its address
+and who it reports as from the Burrow app on the phone. The data is a schema
+of Burrow's PostgreSQL database. See
 [spec.md](spec.md) for the full requirements. This directory is the server;
 the app lives in [android/](android/).
 
@@ -21,8 +23,8 @@ binary (no front-end toolchain).
 
 | Flag | Environment | Default | |
 |---|---|---|---|
-| `-addr` | `TRACKER_ADDR` | `:8081` | The phones' API: plain HTTP on a port of the private network. |
-| `-web-addr` | `TRACKER_WEB_ADDR` | (none) | The web UI: `unix:PATH` for the socket Burrow reaches it on, or `host:port` in development. Empty: no web UI. |
+| `-addr` | `TRACKER_ADDR` | `:8081` | The phones' own port: plain HTTP with no login, on the private network. `off` closes it: the phones then come in through the portal alone. |
+| `-web-addr` | `TRACKER_WEB_ADDR` | (none) | Behind the portal, the web UI and the phones signed in through the Burrow app: `unix:PATH` for the socket Burrow reaches it on, or `host:port` in development. Empty: neither. |
 | `-db` | `TRACKER_DATABASE_URL` | `postgres:///burrow?host=/var/run/postgresql` | PostgreSQL connection: Burrow's database, over the local socket. |
 | `-schema` | `TRACKER_SCHEMA` | `tracker` | The schema holding the tracker's tables (the portal's users are in schema `core`). |
 | `-backup-dir` | `TRACKER_BACKUP_DIR` | `$STATE_DIRECTORY/backups`, else `./backups` | Where the schema is dumped before an upgrade changes it; `off` migrates without a dump. |
@@ -88,22 +90,30 @@ Three pages, in the title bar every Burrow app has:
   every entity at once. The dialog says how many fixes a choice comes to
   before anything is deleted.
 
-**Two listeners.** The web UI is not on the phones' port. The tracker
-listens twice over the one database:
+**Two listeners.** The tracker listens twice over the one database:
 
-- `-addr` is the phones': plain HTTP with no login on the private network, as
-  before. It reads and adds; it cannot delete and serves no pages.
-- `-web-addr` is the web UI's: its pages and an API that has everything the
-  phones' has plus deleting. In production it is a unix socket that only the
-  Burrow portal can reach. The portal does the HTTPS and the logging in,
-  serves the tracker under `/tracker/`, and tells it which user each request
-  is from; a request the portal did not vouch for is refused.
+- `-web-addr` is behind the Burrow portal: the web UI's pages, and an API
+  that has everything the phones need plus deleting. In production it is a
+  unix socket that only the portal can reach. The portal does the HTTPS and
+  the logging in, serves the tracker under `/tracker/`, and tells it which
+  user each request is from; a request the portal did not vouch for is
+  refused. Since 0.3 this is the phones' way in too: the Android app is
+  signed in through the Burrow app on the phone (Burrow 0.6.0 or later),
+  and the portal takes its requests as that user's.
+- `-addr` is the port the phones had before that: plain HTTP with no login
+  on the private network. It reads and adds; it cannot delete and serves no
+  pages. It is still open by default, so that a phone goes on reporting
+  until its app is updated and connected with Burrow; `TRACKER_ADDR=off`
+  closes it once every phone is (see [Configuration](#configuration)).
 
 The tracker has no users of its own: the users are the portal's. An entity
 can have one of them as its owner, which says whose phone it is and nothing
 more: everyone who can log in to the portal sees every entity and can delete
-any of it, as in Burrow's other apps. A phone reports without logging in,
-so its entity is nobody's until someone says on the Data page whose it is.
+any of it, as in Burrow's other apps. A phone connected through Burrow
+makes its entity its user's when it connects, where the entity is still
+nobody's; on the phones' own port nobody is logged in, and an entity made
+there is nobody's until someone says on the Data page whose it is. The Data
+page goes on deciding either way.
 Like those apps the tracker keeps its data in a schema of
 its own in Burrow's PostgreSQL database, so one dump of that database covers
 it (see [Backup](#backup)). The title bar, tables,
@@ -147,7 +157,11 @@ All JSON; errors are `{"error": "message"}` with 400 (bad input), 404
 UTC; clients may send any offset and any sub-second precision, and the
 server keeps and returns whole seconds (`2026-12-03T18:30:00Z`).
 
-### The phones' API (`-addr`)
+### The phones' API
+
+On the phones' own port (`-addr`) as it is, and behind the portal under
+`/tracker/api/...`, where the Burrow app's token says who is asking (sent as
+`Authorization: Bearer ...`; without one the portal answers 401).
 
     GET  /api/version                  {"app": "tracker", "server_id", "version", "date", "build"}
     PUT  /api/entities/{id}            {"name"?, "source"?, "icon"?, "color"?}  create or update; 200 with the entity
@@ -218,7 +232,9 @@ unset.
 Everything above, and what only a logged-in person gets. Behind the portal
 these are under `/tracker/api/...`; a request without the portal's word on
 who it is from gets 401, and one made with a Burrow API token 403 (the web
-API is for people; programs have the phones' port).
+API is for people; a phone signed in through the Burrow app is one, since
+someone typed a password there, and the portal presents its requests as
+that user's session).
 
     GET    /api/me                {"user": {"id", "name", "color", "is_admin"}}
     GET    /api/users             [{"id", "name", "color", "is_virtual"}] the portal's users, by name
@@ -294,7 +310,10 @@ In psql: `sudo -u tracker psql burrow` has the search path already; as
 
 The phone client lives in [android/](android/): Kotlin and Jetpack Compose,
 built for GrapheneOS first, queueing fixes offline and showing every entity
-in OsmAnd. See [android/README.md](android/README.md) for the design and
+in OsmAnd. It signs in through the Burrow app on the phone (Burrow's
+`android/`), which gives it the tracker's address behind the portal and a
+token; the tracker's own port, where still open, can be typed in by hand
+instead. See [android/README.md](android/README.md) for the design and
 [android/SETUP.md](android/SETUP.md) for the toolchain; `make android`,
 `make android-test`, `make android-release` and `make android-install` wrap
 the Gradle build.
@@ -306,9 +325,11 @@ The server runs as a systemd service on a Debian 13 host, behind the
 (0.5.0 or later) has to be installed first, from its own checkout (`sudo
 deploy/install.sh` there): it holds the PostgreSQL database the tracker's
 tables are a schema of, and does the HTTPS and the logging in for the web
-UI. The phones do not go through it: their API listens on plain HTTP with
-no authentication on a port of its own, so keep that port on a private
-network (the intended setup is a WireGuard VPN).
+UI and for the phones (those need Burrow 0.6.0 or later, and the Burrow app
+on each phone). The tracker also still listens on a port of its own, plain
+HTTP with no authentication, for phones whose app has not been connected
+with Burrow yet: keep that port on a private network (a WireGuard VPN), and
+close it with `TRACKER_ADDR=off` once no phone uses it.
 
 ### Install
 
@@ -356,7 +377,7 @@ entity and can delete. Whose a phone is is said on the web UI's Data page.
 
 `/etc/tracker/tracker.env` holds `KEY=VALUE` lines read by systemd:
 
-    TRACKER_ADDR=:8081                   # the phones' API; default reaches the whole LAN
+    TRACKER_ADDR=:8081                   # the phones' own port (no login); default reaches the whole LAN. "off" closes it
     TRACKER_WEB_ADDR=unix:/run/tracker/tracker.sock   # the web UI, for the portal; empty = no web UI
     TRACKER_DATABASE_URL=postgres:///burrow?host=/var/run/postgresql
     TRACKER_SCHEMA=tracker

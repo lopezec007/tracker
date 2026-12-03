@@ -58,6 +58,8 @@ data class EntityDto(
     /** An OsmAnd drawable name ("" = default) and "#rrggbb" ("" = default); see osmand/EntityAppearance. */
     val icon: String = "",
     val color: String = "",
+    /** The portal's user whose entity this is; null for nobody's (and from a server older than 0.2). */
+    val owner_id: Long? = null,
     val latest: FixDto? = null,
 )
 

@@ -18,8 +18,10 @@ import androidx.work.WorkerParameters
 import io.github.lopezec007.tracker.TrackerApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 class SyncScheduler(
@@ -45,7 +47,11 @@ class SyncScheduler(
     }
 
     private suspend fun runNow() {
-        val result = engine.sync()
+        // Once started, a run is not stopped by the next request (which
+        // cancels this job to replace a pending one): stopped half-way, a
+        // batch the server has taken would still be in the queue and go
+        // twice. The next run waits its turn; the engine runs one at a time.
+        val result = withContext(NonCancellable) { engine.sync() }
         if (result !is SyncResult.Done && result !is SyncResult.NotConfigured) scheduleRetry()
     }
 

@@ -39,6 +39,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Connected through Burrow: what it says may have changed while the
+        // app was away (signed in again, another user). Nothing otherwise.
+        vm.refreshBurrow()
+    }
+
     override fun onResume() {
         super.onResume()
         // The service is started whenever the app is opened and allowed to

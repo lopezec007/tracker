@@ -2,7 +2,21 @@
 
 What each release changed and fixed, newest first. Burrow's Updates page
 shows these entries when a release is installed, so every release adds its
-own: a `## X.Y.Z (date)` line, then `### Changed
+own: a `## X.Y.Z (date)` line, then `### Changed` and `### Fixed` with one
+plain line per bullet.
+
+## 0.3.0 (2026-12-03)
+
+### Changed
+- The Android app signs in through the Burrow app on the phone: choose "Connect with Burrow" in its setup, and there is no address to type. This needs Burrow 0.6.0 or later, the Burrow app, and Tracker's Android app 0.2.0.
+- A phone connected that way reports through the portal, over HTTPS, as its Burrow user. Its entity becomes that user's, unless the Data page already says whose it is.
+- A phone that is signed out, in Burrow or from the portal's Devices page, stops sending and keeps its fixes until it is signed in again.
+- The phones' own port (8081, no login) stays open for phones not yet connected. Once none is left, TRACKER_ADDR=off in /etc/tracker/tracker.env closes it.
+- A phone set up with the old address goes on working as it is until its app is updated and connected with Burrow; fixes still queued on it are kept.
+
+## 0.2.0 (2026-12-03)
+
+### Changed
 - Tracker has a web UI and is an app in Burrow: log in to the portal and open Tracker.
 - The Map page shows where everyone is now on an OpenStreetMap map, updated every half minute.
 - The History page shows where one entity has been, on the map and as a table, for any range of days or for all time.

@@ -51,6 +51,10 @@ class SyncEngineTest {
 
     /** A tiny fake server: entities by id -> name, every accepted fix's device_time in order. */
     private val entities = LinkedHashMap<String, String>()
+
+    /** Whose each entity is (the portal's user id), where someone has said; and whether the fake refuses being told (400). */
+    private val owners = HashMap<String, Long>()
+    private var refuseOwner = false
     private val received = ArrayList<String>()
     private val requests = ArrayList<RecordedRequest>()
 
@@ -88,9 +92,14 @@ class SyncEngineTest {
                     }
                     path.startsWith("/api/entities/") && request.method == "PUT" -> {
                         val id = path.removePrefix("/api/entities/")
-                        val name = Json.parseToJsonElement(request.body.readUtf8()).jsonObject["name"]!!.jsonPrimitive.content
+                        val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        body["owner_id"]?.let {
+                            if (refuseOwner) return json.setResponseCode(400).setBody("""{"error":"owner_id: there is no user"}""")
+                            owners[id] = it.jsonPrimitive.content.toLong()
+                        }
+                        val name = body["name"]?.jsonPrimitive?.content ?: entities[id].orEmpty()
                         entities[id] = name
-                        json.setBody("""{"id":"$id","name":"$name","source":"phone","created_at":"c","updated_at":"u","latest":null}""")
+                        json.setBody("""{"id":"$id","name":"$name","source":"phone","created_at":"c","updated_at":"u","owner_id":${owners[id]},"latest":null}""")
                     }
                     else -> json.setResponseCode(404).setBody("""{"error":"not found"}""")
                 }
@@ -323,5 +332,53 @@ class SyncEngineTest {
         engine.reset()
         assertEquals(0, db.pendingFixes().count())
         assertEquals(SyncState(), engine.state.value)
+    }
+
+    // ---- connected through Burrow: whose the phone's entity is
+
+    @Test
+    fun aPhoneJustConnectedThroughBurrowMakesItsEntityThatUsers() = runBlocking {
+        var claimed = 0
+        identity = Identity("phone-1", "Evan", claimFor = 7L)
+        engine = SyncEngine(db, { api }, { identity }, gate(), now = { now }, onClaimed = { claimed++ })
+        queue(1)
+        assertEquals(SyncResult.Done, engine.sync())
+        assertEquals(7L, owners["phone-1"])
+        assertEquals(1, claimed)
+        assertEquals(listOf("GET", "PUT", "PUT", "POST"), requests.map { it.method })
+        // The name is not sent again with it: nothing but the owner.
+        assertEquals("Evan", entities["phone-1"])
+    }
+
+    @Test
+    fun anEntityThatIsSomeonesAlreadyIsLeftTheirs() = runBlocking {
+        var claimed = 0
+        owners["phone-1"] = 3L  // said in the web UI
+        identity = Identity("phone-1", "Evan", claimFor = 7L)
+        engine = SyncEngine(db, { api }, { identity }, gate(), now = { now }, onClaimed = { claimed++ })
+        assertEquals(SyncResult.Done, engine.sync())
+        assertEquals(3L, owners["phone-1"])
+        assertEquals(1, claimed)  // and not asked again
+        assertEquals(listOf("GET", "PUT"), requests.map { it.method })
+    }
+
+    @Test
+    fun aServerThatWillNotHaveTheOwnerStillGetsTheFixes() = runBlocking {
+        var claimed = 0
+        refuseOwner = true
+        identity = Identity("phone-1", "Evan", claimFor = 7L)
+        engine = SyncEngine(db, { api }, { identity }, gate(), now = { now }, onClaimed = { claimed++ })
+        queue(2)
+        assertEquals(SyncResult.Done, engine.sync())
+        assertNull(owners["phone-1"])
+        assertEquals(1, claimed)
+        assertEquals(2, received.size)
+    }
+
+    @Test
+    fun withoutAClaimNobodyIsNamed() = runBlocking {
+        assertEquals(SyncResult.Done, engine.sync())
+        assertTrue(owners.isEmpty())
+        assertEquals(listOf("GET", "PUT"), requests.map { it.method })
     }
 }

@@ -21,7 +21,7 @@ import (
 // without, it reads the portal's headers.
 func setupWeb(t *testing.T, dev bool) (phones, web *httptest.Server, robin string) {
 	t.Helper()
-	s := newServer(t, "0.2.0", "2026-12-03")
+	s := newServer(t, "0.3.0", "2026-12-03")
 	id := testdb.AddUser(t, pool, "Robin")
 	guard, cfg := app.Guard{}, Web{TileURL: "https://tiles.example/{z}/{x}/{y}.png", TileMaxZoom: 19}
 	if dev {
@@ -142,7 +142,7 @@ func TestWebNeedsAnIdentity(t *testing.T) {
 	}
 	// The version is public: the portal asks for it over the socket to see that the app is up.
 	var v map[string]string
-	if c := as(t, web, "", "", "GET", "/api/version", "", &v); c != 200 || v["app"] != "tracker" || v["version"] != "0.2.0" {
+	if c := as(t, web, "", "", "GET", "/api/version", "", &v); c != 200 || v["app"] != "tracker" || v["version"] != "0.3.0" {
 		t.Fatalf("version from no one: %d %v", c, v)
 	}
 
@@ -234,6 +234,45 @@ func TestWebHasThePhonesAPIToo(t *testing.T) {
 	}
 	if c, body := call(t, web, "GET", "/api/nothing", nil, nil); c != 404 {
 		t.Fatalf("unknown path: %d %s", c, body)
+	}
+}
+
+// A phone signed in through the Burrow app is a session like a browser's
+// (the portal turns its token into the same two headers): it reports and
+// reads under the portal as that user, and can say that its entity is theirs.
+func TestWebIsThePhonesWayInToo(t *testing.T) {
+	phones, web, robin := setupWeb(t, false)
+	robinID, _ := strconv.ParseInt(robin, 10, 64)
+
+	// Nobody: nothing but the version, which says which tracker this is.
+	if c, body := call(t, web, "PUT", "/api/entities/ph", map[string]any{"name": "Phone", "source": "phone"}, nil); c != 401 {
+		t.Fatalf("a PUT from nobody: %d %s", c, body)
+	}
+	var v map[string]any
+	if c := as(t, web, robin, "", "GET", "/api/version", "", &v); c != 200 || v["app"] != "tracker" || v["server_id"] == "" {
+		t.Fatalf("version: %d %v", c, v)
+	}
+
+	// The app's sync, as Robin: the entity, whose it is, the fixes.
+	var e map[string]any
+	if c := as(t, web, robin, "", "PUT", "/api/entities/ph", `{"name":"Phone","source":"phone"}`, &e); c != 200 || e["owner_id"] != nil {
+		t.Fatalf("put: %d %v", c, e)
+	}
+	if c := as(t, web, robin, "", "PUT", "/api/entities/ph", `{"owner_id":`+robin+`}`, &e); c != 200 || e["owner_id"] != float64(robinID) || e["name"] != "Phone" {
+		t.Fatalf("claim: %d %v", c, e)
+	}
+	var posted map[string]any
+	if c := as(t, web, robin, "", "POST", "/api/entities/ph/fixes", `[{"lat":45.5,"lon":-73.6,"device_time":"2026-12-03T18:00:00Z"}]`, &posted); c != 201 || posted["accepted"] != float64(1) {
+		t.Fatalf("post: %d %v", c, posted)
+	}
+	// The same store as the phones' own port: what came in here is there.
+	var es []map[string]any
+	if c, _ := call(t, phones, "GET", "/api/entities", nil, &es); c != 200 || len(es) != 1 || es[0]["latest"] == nil || es[0]["owner_id"] != float64(robinID) {
+		t.Fatalf("the phones' port: %d %v", c, es)
+	}
+	var fixes []map[string]any
+	if c := as(t, web, robin, "", "GET", "/api/entities/ph/fixes?limit=10", "", &fixes); c != 200 || len(fixes) != 1 {
+		t.Fatalf("fixes: %d %v", c, fixes)
 	}
 }
 

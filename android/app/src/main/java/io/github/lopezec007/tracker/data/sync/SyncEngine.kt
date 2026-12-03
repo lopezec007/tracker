@@ -7,6 +7,7 @@
 package io.github.lopezec007.tracker.data.sync
 
 import io.github.lopezec007.tracker.data.api.ApiException
+import io.github.lopezec007.tracker.data.api.EntityDto
 import io.github.lopezec007.tracker.data.api.FixInput
 import io.github.lopezec007.tracker.data.api.TrackerApi
 import io.github.lopezec007.tracker.data.db.PendingFixEntity
@@ -49,8 +50,12 @@ sealed class SyncResult {
     data class WrongServer(val reason: String) : SyncResult()
 }
 
-/** What the server must know about this phone before it takes fixes. */
-data class Identity(val entityId: String, val name: String)
+/**
+ * What the server must know about this phone before it takes fixes.
+ * [claimFor] is the Burrow user the phone has just been connected as: its
+ * entity is made that user's, once, where it is still nobody's.
+ */
+data class Identity(val entityId: String, val name: String, val claimFor: Long? = null)
 
 class SyncEngine(
     private val db: TrackerDatabase,
@@ -64,6 +69,8 @@ class SyncEngine(
     private val batchSize: Int = TrackerApi.MAX_BATCH,
     /** Queued fixes older than this are pruned instead of sent. */
     private val maxAgeMs: Long = MAX_QUEUE_AGE_MS,
+    /** The entity's owner has been seen to (Identity.claimFor): not to be asked again. */
+    private val onClaimed: suspend () -> Unit = {},
 ) {
     private val mutex = Mutex()
     private val _state = MutableStateFlow(SyncState())
@@ -119,7 +126,7 @@ class SyncEngine(
         _state.update { it.copy(serverVersion = version.version) }
         // Cheap and idempotent: the server learns the current name, and the
         // entity exists before its fixes arrive.
-        api.putEntity(identity.entityId, identity.name)
+        claim(api, identity, api.putEntity(identity.entityId, identity.name))
         while (true) {
             val batch = db.pendingFixes().oldest(batchSize)
             if (batch.isEmpty()) break
@@ -127,6 +134,24 @@ class SyncEngine(
             _state.update { it.copy(pending = db.pendingFixes().count()) }
         }
         return SyncResult.Done
+    }
+
+    /**
+     * The phone was just connected through Burrow: its entity becomes that
+     * user's, unless someone has already said whose it is (in the web UI,
+     * which goes on deciding). A server that will not have it is not asked
+     * again: the fixes matter more.
+     */
+    private suspend fun claim(api: TrackerApi, identity: Identity, entity: EntityDto) {
+        val user = identity.claimFor ?: return
+        if (entity.owner_id == null) {
+            try {
+                api.putOwner(identity.entityId, user)
+            } catch (e: ApiException) {
+                if (!e.isClientError || e.isUnauthorized) throw e
+            }
+        }
+        onClaimed()
     }
 
     /**

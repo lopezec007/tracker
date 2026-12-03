@@ -1,5 +1,6 @@
-// The phone's own settings, in DataStore: the server and its pinned
-// identity, the identity of this phone (a display name and the entity id
+// The phone's own settings, in DataStore: the server (with, when the app is
+// connected through the Burrow app, the token and the user that gave) and
+// its pinned identity, the identity of this phone (a display name and the entity id
 // generated once), the collection intervals, the pause switch and the
 // OsmAnd routing profile.
 package io.github.lopezec007.tracker.prefs
@@ -24,6 +25,15 @@ data class AppPrefs(
     val serverUrl: String = "",
     /** The server_id of the tracker server at [serverUrl], pinned on the first successful probe; "" until then. */
     val pinnedServerId: String = "",
+    // Set up with "Connect with Burrow": the address above and the token
+    // here are what the Burrow app gave, and follow it (burrow/BurrowLink.kt).
+    val viaBurrow: Boolean = false,
+    val burrowToken: String = "",
+    /** The Burrow user the phone reports as: the portal's id, and the name for showing. */
+    val burrowUserId: Long? = null,
+    val burrowUser: String = "",
+    /** This phone's entity is still to be made that user's, where it is nobody's (once, after connecting; SyncEngine). */
+    val claimOwner: Boolean = false,
     val name: String = "",
     /** Generated once by [Prefs.ensureEntityId]; "" only before that first run. Never changes. */
     val entityId: String = "",
@@ -69,6 +79,11 @@ class Prefs(private val context: Context) {
     private object K {
         val serverUrl = stringPreferencesKey("server_url")
         val pinnedServerId = stringPreferencesKey("pinned_server_id")
+        val viaBurrow = booleanPreferencesKey("via_burrow")
+        val burrowToken = stringPreferencesKey("burrow_token")
+        val burrowUserId = longPreferencesKey("burrow_user_id")
+        val burrowUser = stringPreferencesKey("burrow_user")
+        val claimOwner = booleanPreferencesKey("claim_owner")
         val routingProfile = stringPreferencesKey("routing_profile")
         val name = stringPreferencesKey("name")
         val entityId = stringPreferencesKey("entity_id")
@@ -90,6 +105,11 @@ class Prefs(private val context: Context) {
     private fun fromPrefs(p: Preferences) = AppPrefs(
         serverUrl = p[K.serverUrl] ?: "",
         pinnedServerId = p[K.pinnedServerId] ?: "",
+        viaBurrow = p[K.viaBurrow] ?: false,
+        burrowToken = p[K.burrowToken] ?: "",
+        burrowUserId = p[K.burrowUserId],
+        burrowUser = p[K.burrowUser] ?: "",
+        claimOwner = p[K.claimOwner] ?: false,
         routingProfile = p[K.routingProfile]?.takeIf { it in AppPrefs.ROUTING_PROFILES } ?: AppPrefs.DEFAULT_ROUTING_PROFILE,
         name = p[K.name] ?: "",
         entityId = p[K.entityId] ?: "",
@@ -117,14 +137,43 @@ class Prefs(private val context: Context) {
     }
 
     /**
-     * Points the app at [url] and pins [serverId] as its identity ("" when
-     * the address was accepted unreached: the first successful probe pins).
-     * Any earlier pin is dropped with the old address.
+     * Points the app at [url], as typed in Setup, and pins [serverId] as its
+     * identity ("" when the address was accepted unreached: the first
+     * successful probe pins). Any earlier pin is dropped with the old
+     * address, and whatever the Burrow app had given is no longer what counts.
      */
     suspend fun setServer(url: String, serverId: String = "") = context.dataStore.edit {
         it[K.serverUrl] = url
         it[K.pinnedServerId] = serverId
+        it.remove(K.viaBurrow)
+        it.remove(K.burrowToken)
+        it.remove(K.burrowUserId)
+        it.remove(K.burrowUser)
+        it.remove(K.claimOwner)
         it[K.setupDone] = url.isNotBlank() && !it[K.name].isNullOrBlank()
+    }
+
+    /**
+     * The server, the token and the user as the Burrow app gave them. The
+     * pinned identity is left as it is: the same tracker at another address
+     * is still that tracker. A phone that has no name yet takes the user's.
+     */
+    suspend fun setBurrow(url: String, token: String, userId: Long, userName: String) = context.dataStore.edit {
+        it[K.serverUrl] = url
+        it[K.burrowToken] = token
+        it[K.burrowUserId] = userId
+        it[K.burrowUser] = userName
+        it[K.viaBurrow] = true
+        if (it[K.name].isNullOrBlank() && AppPrefs.cleanName(userName).isNotBlank()) it[K.name] = AppPrefs.cleanName(userName)
+        it[K.setupDone] = url.isNotBlank() && !it[K.name].isNullOrBlank()
+    }
+
+    /** Burrow gives no token any more: the one it gave is not kept. */
+    suspend fun forgetToken() = context.dataStore.edit { it.remove(K.burrowToken) }
+
+    /** Whether this phone's entity is still to be made the Burrow user's (asked for when connecting, done by the next sync). */
+    suspend fun setClaimOwner(claim: Boolean) = context.dataStore.edit {
+        if (claim) it[K.claimOwner] = true else it.remove(K.claimOwner)
     }
 
     /** Pins the server id seen by the first successful probe (ServerGate). */

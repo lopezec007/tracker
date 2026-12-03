@@ -185,4 +185,69 @@ class TrackerApiTest {
         }
         assertEquals(500, TrackerApi.MAX_BATCH)
     }
+
+    // ---- behind the Burrow portal
+
+    @Test
+    fun theBaseUrlKeepsThePortalsPath() = runBlocking {
+        val portal = TrackerApi(TrackerApi.parseBaseUrl(server.url("/tracker/").toString())!!, FixedToken("ba_1"))
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("[]"))
+        portal.listEntities()
+        val req = server.takeRequest()
+        assertEquals("/tracker/api/entities", req.path)
+        assertEquals("Bearer ba_1", req.getHeader("Authorization"))
+    }
+
+    @Test
+    fun theTrackersOwnPortIsSentNoToken() = runBlocking {
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("[]"))
+        api.listEntities()
+        assertNull(server.takeRequest().getHeader("Authorization"))
+    }
+
+    @Test
+    fun theOwnerIsSentAloneSoTheNameStays() = runBlocking {
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"id":"a1","name":"Evan","owner_id":7,"latest":null}"""))
+        val e = api.putOwner("a1", 7)
+        assertEquals(7L, e.owner_id)
+        val req = server.takeRequest()
+        assertEquals("PUT", req.method)
+        assertEquals("""{"owner_id":7}""", req.body.readUtf8())
+        // Nobody's, and a server that does not say: null either way.
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""[{"id":"a1","owner_id":null},{"id":"b2"}]"""))
+        assertEquals(listOf<Long?>(null, null), api.listEntities().map { it.owner_id })
+    }
+
+    @Test
+    fun aRefusedTokenIsRenewedOnceAndA401SaysWhatTheCredentialsSay() = runBlocking {
+        val renewed = mutableListOf<String>()
+        val creds = object : Credentials {
+            var held = "old"
+            override fun token() = held
+            override fun renew(refused: String): String? {
+                renewed += refused
+                held = "new"
+                return held
+            }
+            override fun refusedMessage() = "sign in again"
+        }
+        val portal = TrackerApi(TrackerApi.parseBaseUrl(server.url("/tracker/").toString())!!, creds)
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":"not signed in"}"""))
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("[]"))
+        portal.listEntities()
+        assertEquals("Bearer old", server.takeRequest().getHeader("Authorization"))
+        assertEquals("Bearer new", server.takeRequest().getHeader("Authorization"))
+        assertEquals(listOf("old"), renewed)
+
+        // Refused again with the new one: not tried a third time.
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":"not signed in"}"""))
+        try {
+            portal.listEntities()
+            fail("expected ApiException")
+        } catch (e: ApiException) {
+            assertTrue(e.isUnauthorized)
+            assertEquals("sign in again", e.message)
+        }
+        assertEquals(3, server.requestCount)
+    }
 }

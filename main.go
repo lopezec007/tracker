@@ -3,7 +3,7 @@
 //
 // Usage:
 //
-//	tracker [-addr :8081] [-web-addr unix:/run/tracker/tracker.sock]
+//	tracker [-addr :8081|off] [-web-addr unix:/run/tracker/tracker.sock]
 //	        [-db postgres:///burrow?host=/var/run/postgresql] [-schema tracker] [-backup-dir DIR]
 //	        [-tile-url URL] [-static DIR] [-dev-user NAME]
 //	tracker -version
@@ -17,17 +17,20 @@
 //
 // There are two listeners over the one database:
 //
-//   - -addr is the phones': plain HTTP and JSON on a port of the private
-//     network, with no login, as it always was. It can read and add, never
-//     delete, and serves no pages.
-//   - -web-addr is the web UI's: the map, the history and deleting it. It is
-//     an app behind the Burrow portal (github.com/lopezec007/burrow), which
-//     does the HTTPS and the logging in and passes each request on over a
-//     unix socket, saying whom it is from; the tracker serves plain HTTP on
-//     that socket (-web-addr unix:...), which only the portal can reach.
-//     Its pages and API are written relative, so they are the same under
-//     the portal's /tracker/ as at the root of a port of their own. Without
-//     -web-addr there is no web UI.
+//   - -web-addr is behind the Burrow portal (github.com/lopezec007/burrow),
+//     which does the HTTPS and the logging in and passes each request on
+//     over a unix socket, saying whom it is from; the tracker serves plain
+//     HTTP on that socket (-web-addr unix:...), which only the portal can
+//     reach. It is the web UI's (the map, the history and deleting it), and
+//     since 0.3 the phones' too: the Android app, signed in through the
+//     Burrow app on the phone, reports and reads here as its user, under
+//     the portal's /tracker/. Its pages and API are written relative, so
+//     they are the same there as at the root of a port of their own.
+//     Without -web-addr there is neither.
+//   - -addr is the port the phones had before that, and may still have:
+//     plain HTTP and JSON on the private network, with no login. It can
+//     read and add, never delete, and serves no pages. "off" closes it
+//     (TRACKER_ADDR=off), once every phone comes in through the portal.
 //
 // Without a portal, for development and the end-to-end tests, -web-addr
 // takes a TCP address and -dev-user the name of a user every request is then
@@ -85,11 +88,14 @@ var staticFS embed.FS
 // Version is the semantic version of this release and VersionDate the day it
 // was cut. build is the git description, set via -ldflags "-X main.build=...".
 const (
-	Version     = "0.2.0"
+	Version     = "0.3.0"
 	VersionDate = "2026-12-03"
 )
 
 var build = "dev"
+
+// noAddr is -addr's value for no port of the phones' own.
+const noAddr = "off"
 
 // The map's tiles unless -tile-url says otherwise: OpenStreetMap's own tile
 // server, which has tiles down to zoom 19.
@@ -271,7 +277,7 @@ func importCmd(args []string) {
 
 func serve() {
 	f := addDBFlags(flag.CommandLine, schemaBackupUse)
-	addr := flag.String("addr", envOr("TRACKER_ADDR", ":8081"), "listen address of the phones' API (host:port)")
+	addr := flag.String("addr", envOr("TRACKER_ADDR", ":8081"), `listen address of the phones' own port (host:port: plain HTTP, no login), or "off" for none: the phones then come in through the portal alone`)
 	webAddr := flag.String("web-addr", envOr("TRACKER_WEB_ADDR", ""), `listen address of the web UI: "unix:PATH" for the socket the Burrow portal reaches it on, or "host:port" (development); empty for no web UI`)
 	tileURL := flag.String("tile-url", envOr("TRACKER_TILE_URL", defaultTileURL), "the map's tile template ({z}/{x}/{y}); OpenStreetMap's tile server by default")
 	staticDir := flag.String("static", envOr("TRACKER_STATIC_DIR", ""), "serve the web UI from this directory instead of the copy built into the binary (for development)")
@@ -291,6 +297,9 @@ func serve() {
 	}
 	if *devName != "" && *webAddr == "" {
 		log.Fatal("-dev-user (TRACKER_DEV_USER) is the web UI's: it needs -web-addr (TRACKER_WEB_ADDR)")
+	}
+	if *addr == noAddr && *webAddr == "" {
+		log.Fatal("-addr off (TRACKER_ADDR=off) without -web-addr (TRACKER_WEB_ADDR) leaves nothing to listen on")
 	}
 	// Until 0.2 the data was a SQLite file, named by TRACKER_DB. A
 	// configuration that still names one is not an error (the file is not
@@ -326,24 +335,29 @@ func serve() {
 	done := make(chan error, 2)
 	listening := 0
 
-	// The phones' API.
-	mux := http.NewServeMux()
-	mux.Handle("/api/", srv.Handler())
-	mux.Handle("/", http.NotFoundHandler())
-	ln, err := app.Listen(*addr)
-	if err != nil {
-		log.Fatal(err)
+	// The phones' own port, where it is still open: no login, so no deleting.
+	if *addr == noAddr {
+		log.Printf("tracker %s (%s): the phones' own port is closed (-addr off); they come in through the portal (schema %s)", Version, build, *f.schema)
+	} else {
+		mux := http.NewServeMux()
+		mux.Handle("/api/", srv.Handler())
+		mux.Handle("/", http.NotFoundHandler())
+		ln, err := app.Listen(*addr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if app.IsUnix(ln) {
+			log.Fatalf("-addr (TRACKER_ADDR) %s is a unix socket: the phones' own port is a port; the socket is the portal's (-web-addr)", *addr)
+		}
+		log.Printf("tracker %s (%s) listening on %s (schema %s): the phones' own port, with no login; TRACKER_ADDR=off closes it", Version, build, ln.Addr(), *f.schema)
+		listening++
+		go func() { done <- app.Serve(ctx, ln, logRequests("", mux)) }()
 	}
-	if app.IsUnix(ln) {
-		log.Fatalf("-addr (TRACKER_ADDR) %s is a unix socket: the phones need a port; the socket is the web UI's (-web-addr)", *addr)
-	}
-	log.Printf("tracker %s (%s) listening on %s (schema %s)", Version, build, ln.Addr(), *f.schema)
-	listening++
-	go func() { done <- app.Serve(ctx, ln, logRequests("", mux)) }()
 
-	// The web UI: the tracker's own files with the front end it shares with
-	// the portal and the other apps under _ui/, and the API with deleting in
-	// it, for whoever the portal says is asking.
+	// Behind the portal: the web UI (the tracker's own files with the front
+	// end it shares with the portal and the other apps under _ui/) and the
+	// API, with deleting in it, for whoever the portal says is asking: a
+	// person at a browser, or a phone signed in through the Burrow app.
 	if *webAddr != "" {
 		var static fs.FS
 		if *staticDir != "" {
@@ -369,7 +383,7 @@ func serve() {
 		case !app.IsUnix(wln):
 			log.Printf("WARNING: the web UI is on a TCP address (%s) without -dev-user: whoever can reach it can say they are anyone and delete everything. In production it listens on a unix socket behind the Burrow portal.", wln.Addr())
 		}
-		log.Printf("web UI listening on %s", wln.Addr())
+		log.Printf("listening for the portal on %s: the web UI, and the phones signed in through Burrow", wln.Addr())
 		listening++
 		go func() { done <- app.Serve(ctx, wln, app.SecurityHeaders(logRequests("web ", webMux))) }()
 	}

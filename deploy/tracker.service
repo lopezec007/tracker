@@ -6,19 +6,20 @@
 # does not set a variable.
 #
 # One service, two listeners over the one database:
-#   - TRACKER_ADDR, a TCP port: the API the phones report to and read from.
-#     Plain HTTP with no login, for the private network (the VPN), as it has
-#     been since 0.1. It reads and adds, never deletes, and serves no pages.
-#     The phones never go through the portal.
-#   - TRACKER_WEB_ADDR, a unix socket: the web UI (the map, the history and
-#     deleting it), behind the Burrow portal, which does the HTTPS and the
-#     logging in and passes each request on over this socket.
+#   - TRACKER_WEB_ADDR, a unix socket, behind the Burrow portal, which does
+#     the HTTPS and the logging in and passes each request on over this
+#     socket: the web UI (the map, the history and deleting it) and, since
+#     0.3, the phones, whose app is signed in through the Burrow app.
+#   - TRACKER_ADDR, a TCP port: the phones' own, from before that. Plain
+#     HTTP with no login, for the private network (the VPN), for phones not
+#     yet connected with Burrow. It reads and adds, never deletes, and
+#     serves no pages. TRACKER_ADDR=off (tracker.env) closes it.
 
 [Unit]
 Description=Tracker location tracker
-# The portal is the web UI's only way in, but the tracker runs without it,
-# and the phones never go through it: Wants, not Requires, so a restart of
-# the portal (an update, a newly registered app) leaves the tracker running.
+# The portal is the way in, but the tracker runs without it (the phones
+# queue what they cannot send): Wants, not Requires, so a restart of the
+# portal (an update, a newly registered app) leaves the tracker running.
 After=network-online.target postgresql.service burrow.service
 Wants=network-online.target postgresql.service burrow.service
 
@@ -27,9 +28,9 @@ Type=simple
 User=tracker
 Group=tracker
 
-# Defaults; values in the EnvironmentFile override these. The phones' port is
-# on every address (IPv4 and IPv6); 0.1's unit had 0.0.0.0:8081, the same
-# port. The database URL connects over PostgreSQL's local socket as the role
+# Defaults; values in the EnvironmentFile override these. The phones' own
+# port is on every address (IPv4 and IPv6) unless tracker.env says off;
+# 0.1's unit had 0.0.0.0:8081, the same port. The database URL connects over PostgreSQL's local socket as the role
 # named like the service user (peer authentication: no password anywhere),
 # to Burrow's database, in which Tracker's tables are the schema "tracker".
 Environment=TRACKER_ADDR=:8081
