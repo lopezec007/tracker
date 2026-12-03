@@ -6,7 +6,15 @@
 *.db-shm
 /dist/
 /.claude/worktrees/
+node_modules/
+e2e/test-results/
+e2e/playwright-report/
 dev.db.bak-*
+/backups/
+
+# Built against the local Burrow checkout (see README, "Development")
+go.work
+go.work.sum
 
 # Android app
 android/.gradle/

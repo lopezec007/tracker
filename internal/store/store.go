@@ -1,29 +1,47 @@
-// Package store is the SQLite persistence layer for the tracker.
+// Package store is the tracker's persistence layer, over PostgreSQL.
 //
-// All timestamps are RFC 3339 UTC. They are stored with a fixed nine
-// fractional digits so that they sort correctly as plain strings (received_at
-// is ordered and range-filtered in SQL) and are emitted in time.RFC3339Nano
-// form, which trims trailing zeros.
+// The tables are in the tracker's own schema of the database it shares with
+// the Burrow portal (internal/db/migrations). Timestamps are *_UTC columns,
+// whole seconds, and leave here as RFC 3339 UTC strings
+// ("2026-12-03T18:30:00Z"). What is measured is numeric with a fixed number
+// of decimal places (seven for a position, two for the rest): a value with
+// more is rounded when it is stored, and one too large for its column is
+// refused like any other invalid value.
+//
+// An entity has two identifiers. The one its source gave it (a phone makes
+// one up) is what the API and this package's callers know it by: Entity.ID
+// here, the Key column there. The table's own ID is a number that only the
+// Fixes rows use, and does not leave this package.
 //
 // The store is the single write path for every position source. The HTTP API
 // calls UpsertEntity and InsertFixes on behalf of phones; a future APRS or
 // ADS-B ingester running inside the same binary would call the same two
 // methods with its own source and metadata. Nothing here is phone-specific.
+//
+// Nothing is pruned by the store itself; what goes, goes because someone
+// asked through DeleteFixes or DeleteEntity (the web UI).
+//
+// Concurrency. Requests run at once, each on a connection of its own. What
+// adds fixes to an entity holds a lock on the entity's row that only
+// deleting the entity conflicts with, so a delete never finds a fix arriving
+// under it: it waits for the batch, or the batch finds the entity gone.
 package store
 
 import (
 	"bytes"
-	"crypto/rand"
-	"database/sql"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // SourcePhone is the source of entities created by the Android app, and the
@@ -36,6 +54,14 @@ const (
 	DefaultLimit = 1000  // fixes returned by ListFixes when no limit is given
 	MaxLimit     = 10000 // largest limit ListFixes accepts
 	MaxName      = 64    // characters in an entity name
+)
+
+// The largest values the columns of a fix hold (numeric(9,2) and
+// numeric(7,2), with room for rounding): far beyond anything on or around
+// the Earth, so they only ever refuse nonsense.
+const (
+	MaxMeters = 9_999_999 // accuracy_m, and altitude_m either side of zero
+	MaxMPS    = 99_999    // speed_mps
 )
 
 var (
@@ -60,11 +86,14 @@ var ErrNotFound = errors.New("not found")
 // "#rrggbb" string; both are "" for the client's default. Latest is its most
 // recent fix by received_at (then id), or nil if it has none.
 type Entity struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Source    string `json:"source"`
-	Icon      string `json:"icon"`
-	Color     string `json:"color"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Source string `json:"source"`
+	Icon   string `json:"icon"`
+	Color  string `json:"color"`
+	// OwnerID is the portal user whose entity this is (Core's Users.ID);
+	// nil is nobody's.
+	OwnerID   *int64 `json:"owner_id"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 	Latest    *Fix   `json:"latest"`
@@ -77,7 +106,17 @@ type EntityPatch struct {
 	Source *string
 	Icon   *string
 	Color  *string
+	// Owner, when not nil, sets whose the entity is: a user's id, or
+	// NoOwner for nobody's.
+	Owner *int64
 }
+
+// NoOwner in EntityPatch.Owner makes an entity nobody's.
+const NoOwner int64 = 0
+
+// MaxUserID is the greatest id a user of the portal can have (Users.ID is a
+// smallint).
+const MaxUserID = math.MaxInt16
 
 // Fix is one position report as exposed by the API. Nullable fields are
 // pointers and are emitted as explicit null.
@@ -97,8 +136,8 @@ type Fix struct {
 }
 
 // NewFix is the input for InsertFixes. DeviceTime is an RFC 3339 string (any
-// offset; it is stored in UTC) and Metadata a JSON object; nil (or the JSON
-// null) means not provided.
+// offset; it is stored in UTC, to the second) and Metadata a JSON object;
+// nil (or the JSON null) means not provided.
 type NewFix struct {
 	DeviceTime *string
 	Lat        float64
@@ -111,156 +150,51 @@ type NewFix struct {
 	Metadata   json.RawMessage
 }
 
+// Store is the tracker's data in one schema of a PostgreSQL database.
 type Store struct {
-	db *sql.DB
-	// LastBackup is the path of the copy taken before migrating an existing
-	// database on Open, or "" if none was needed.
-	LastBackup string
+	// Pool is the connection pool; its sessions' search path starts with the
+	// tracker's schema.
+	Pool *pgxpool.Pool
 }
 
-// schemaVersion is stored in PRAGMA user_version. Bump it whenever migrate()
-// gains a step; an existing database below it is backed up before migrating.
-//
-//	1  entities, fixes
-//	2  entities.icon, entities.color; meta (server_id)
-const schemaVersion = 2
+// New makes a store over a pool opened with db.Open, whose schema has been
+// migrated.
+func New(pool *pgxpool.Pool) *Store { return &Store{Pool: pool} }
 
-// Open opens (creating if necessary) the SQLite database at path and applies
-// the schema. An existing database whose schema is behind is first copied to
-// "<path>.bak-<timestamp>-v<old version>" with SQLite's own backup (VACUUM
-// INTO), so a migration can always be rolled back.
-func Open(path string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)", path)
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	// SQLite handles one writer at a time; serialise through a single conn to
-	// avoid SQLITE_BUSY under concurrent requests.
-	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
-
-	var version, tables int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if version < schemaVersion && tables > 0 && path != ":memory:" {
-		backup := fmt.Sprintf("%s.bak-%s-v%d", path, time.Now().Format("20060102-150405"), version)
-		if _, err := db.Exec(`VACUUM INTO ?`, backup); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("backup before migration to %s: %w", backup, err)
-		}
-		s.LastBackup = backup
-	}
-	if err := s.migrate(version); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if version < schemaVersion {
-		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
-			db.Close()
-			return nil, err
-		}
-	}
-	return s, nil
+// querier is what a query needs of a connection: the pool and a transaction
+// both have it.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func isNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 
-const schema = `
-CREATE TABLE IF NOT EXISTS entities (
-	id         TEXT PRIMARY KEY,
-	name       TEXT NOT NULL,
-	source     TEXT NOT NULL,
-	icon       TEXT NOT NULL DEFAULT '',
-	color      TEXT NOT NULL DEFAULT '',
-	created_at TEXT NOT NULL,
-	updated_at TEXT NOT NULL
-);
-
--- Key/value facts about this installation; server_id is a UUID made once so
--- that a client can tell this server from another machine at the same
--- address.
-CREATE TABLE IF NOT EXISTS meta (
-	key   TEXT PRIMARY KEY,
-	value TEXT NOT NULL
-);
-
--- The fix schema is shared by every source; what a source cannot provide is
--- NULL and its extras go in metadata (a JSON object). Nothing is ever pruned.
-CREATE TABLE IF NOT EXISTS fixes (
-	id          INTEGER PRIMARY KEY AUTOINCREMENT,
-	entity_id   TEXT NOT NULL REFERENCES entities(id),
-	received_at TEXT NOT NULL,
-	device_time TEXT,
-	lat         REAL NOT NULL,
-	lon         REAL NOT NULL,
-	accuracy_m  REAL,
-	altitude_m  REAL,
-	speed_mps   REAL,
-	heading_deg REAL,
-	battery_pct INTEGER,
-	metadata    TEXT
-);
-CREATE INDEX IF NOT EXISTS fixes_entity_time ON fixes(entity_id, received_at, id);
-`
-
-// migrate brings a database at schema version from up to schemaVersion. The
-// schema constant creates the current tables for a fresh database; older
-// databases get the per-version ALTERs first.
-func (s *Store) migrate(from int) error {
-	if from == 1 {
-		for _, stmt := range []string{
-			`ALTER TABLE entities ADD COLUMN icon TEXT NOT NULL DEFAULT ''`,
-			`ALTER TABLE entities ADD COLUMN color TEXT NOT NULL DEFAULT ''`,
-		} {
-			if _, err := s.db.Exec(stmt); err != nil {
-				return fmt.Errorf("migrate 1 -> 2: %w", err)
-			}
-		}
+// refused turns PostgreSQL's refusal of a value (a data exception such as a
+// number too large for its column or JSON it cannot hold, or a failed CHECK)
+// into a ValidationError: it is the client's value that is wrong, and a
+// phone must be told so (400) rather than asked to try again later (500),
+// or it would send the same fix for ever. Any other error is returned as it
+// is.
+func refused(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && (strings.HasPrefix(pe.Code, "22") || pe.Code == "23514") {
+		return verr("a value cannot be stored: %s", pe.Message)
 	}
-	if _, err := s.db.Exec(schema); err != nil {
-		return err
-	}
-	id, err := newUUID()
-	if err != nil {
-		return err
-	}
-	_, err = s.db.Exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('server_id', ?)`, id)
 	return err
 }
 
-// ServerID is the UUID that identifies this database (and so this server)
-// to clients; it is made on first start and never changes.
-func (s *Store) ServerID() (string, error) {
+// ServerID is the UUID that identifies this installation to clients; it is
+// made when the schema is (and carried over by an import), and never
+// changes.
+func (s *Store) ServerID(ctx context.Context) (string, error) {
 	var id string
-	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'server_id'`).Scan(&id)
+	err := s.Pool.QueryRow(ctx, `SELECT Value FROM Settings WHERE Name = 'server_id'`).Scan(&id)
 	return id, err
 }
 
-// newUUID returns a random (version 4) UUID.
-func newUUID() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
-}
-
 // ---------------------------------------------------------------- timestamps
-
-// tsLayout is the stored form: RFC 3339 UTC with nine fractional digits, so
-// that string order is time order.
-const tsLayout = "2006-01-02T15:04:05.000000000Z"
-
-func now() string { return time.Now().UTC().Format(tsLayout) }
 
 // ParseTime parses an RFC 3339 timestamp from a client (any offset, optional
 // fraction) into UTC.
@@ -272,33 +206,36 @@ func ParseTime(s string) (time.Time, error) {
 	return t.UTC(), nil
 }
 
-// outTS converts a stored timestamp to its wire form (time.RFC3339Nano).
-func outTS(s string) string {
-	t, err := time.Parse(time.RFC3339Nano, s)
-	if err != nil {
-		return s
+// stamp is a *_UTC column's value as the API writes it.
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+
+func stampPtr(t *time.Time) *string {
+	if t == nil {
+		return nil
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	s := stamp(*t)
+	return &s
 }
 
 // ---------------------------------------------------------------- entities
 
 // UpsertEntity creates the entity, or renames it if it exists, leaving icon
 // and colour alone. See PutEntity for the rules.
-func (s *Store) UpsertEntity(id, name, source string) (*Entity, error) {
+func (s *Store) UpsertEntity(ctx context.Context, id, name, source string) (*Entity, error) {
 	p := EntityPatch{Name: &name}
 	if source != "" {
 		p.Source = &source
 	}
-	return s.PutEntity(id, p)
+	return s.PutEntity(ctx, id, p)
 }
 
 // PutEntity creates or updates the entity. A nil field of the patch is left
 // as it is; an empty Icon or Color clears it. Name is required to create an
 // entity. Source defaults to "phone" on creation and cannot change
-// afterwards (an empty or nil Source means "leave as is"). updated_at moves
-// only when something actually changes.
-func (s *Store) PutEntity(id string, p EntityPatch) (*Entity, error) {
+// afterwards (an empty or nil Source means "leave as is"). Owner is a user of
+// the portal, or NoOwner; a user there is not is a ValidationError.
+// updated_at moves only when something actually changes.
+func (s *Store) PutEntity(ctx context.Context, id string, p EntityPatch) (*Entity, error) {
 	if !validID.MatchString(id) {
 		return nil, verr("id must be 1 to 64 characters of A-Z, a-z, 0-9, '.', '_' or '-'")
 	}
@@ -306,6 +243,9 @@ func (s *Store) PutEntity(id string, p EntityPatch) (*Entity, error) {
 		n := strings.TrimSpace(*p.Name)
 		if c := utf8.RuneCountInString(n); c == 0 || c > MaxName {
 			return nil, verr("name is required and must be at most %d characters", MaxName)
+		}
+		if !utf8.ValidString(n) || strings.ContainsRune(n, 0) {
+			return nil, verr("name must be valid text, without NUL characters")
 		}
 		p.Name = &n
 	}
@@ -322,177 +262,304 @@ func (s *Store) PutEntity(id string, p EntityPatch) (*Entity, error) {
 		c := strings.ToLower(*p.Color)
 		p.Color = &c
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, err
+	if p.Owner != nil && (*p.Owner < 0 || *p.Owner > MaxUserID) {
+		return nil, noUser(*p.Owner)
 	}
-	defer tx.Rollback()
-	var cur Entity
-	err = tx.QueryRow(`SELECT name, source, icon, color FROM entities WHERE id = ?`, id).
-		Scan(&cur.Name, &cur.Source, &cur.Icon, &cur.Color)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		if p.Name == nil {
-			return nil, verr("name is required to create entity %s", id)
-		}
-		source := SourcePhone
-		if p.Source != nil && *p.Source != "" {
-			source = *p.Source
-		}
-		icon, color := "", ""
-		if p.Icon != nil {
-			icon = *p.Icon
-		}
-		if p.Color != nil {
-			color = *p.Color
-		}
-		ts := now()
-		if _, err := tx.Exec(`INSERT INTO entities (id, name, source, icon, color, created_at, updated_at) VALUES (?,?,?,?,?,?,?)`,
-			id, *p.Name, source, icon, color, ts, ts); err != nil {
-			return nil, err
-		}
-	case err != nil:
-		return nil, err
-	default:
-		if p.Source != nil && *p.Source != "" && *p.Source != cur.Source {
-			return nil, verr("source cannot be changed (entity %s is %q)", id, cur.Source)
-		}
-		next := cur
-		if p.Name != nil {
-			next.Name = *p.Name
-		}
-		if p.Icon != nil {
-			next.Icon = *p.Icon
-		}
-		if p.Color != nil {
-			next.Color = *p.Color
-		}
-		if next != cur {
-			if _, err := tx.Exec(`UPDATE entities SET name = ?, icon = ?, color = ?, updated_at = ? WHERE id = ?`,
-				next.Name, next.Icon, next.Color, now(), id); err != nil {
-				return nil, err
+
+	type row struct {
+		Name, Source, Icon, Color string
+		Owner                     int64 // NoOwner for none
+	}
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		for attempt := 0; ; attempt++ {
+			var rowID int32
+			var cur row
+			err := tx.QueryRow(ctx, `SELECT ID, Name, Source, COALESCE(Icon, ''), COALESCE(Color, ''), COALESCE(Owner_ID, 0)
+				FROM Entities WHERE Key = $1 FOR UPDATE`, id).Scan(&rowID, &cur.Name, &cur.Source, &cur.Icon, &cur.Color, &cur.Owner)
+			if err == nil {
+				if p.Source != nil && *p.Source != "" && *p.Source != cur.Source {
+					return verr("source cannot be changed (entity %s is %q)", id, cur.Source)
+				}
+				next := cur
+				if p.Name != nil {
+					next.Name = *p.Name
+				}
+				if p.Icon != nil {
+					next.Icon = *p.Icon
+				}
+				if p.Color != nil {
+					next.Color = *p.Color
+				}
+				if p.Owner != nil {
+					next.Owner = *p.Owner
+				}
+				if next == cur {
+					return nil
+				}
+				_, err := tx.Exec(ctx, `UPDATE Entities SET Name = $2, Icon = NULLIF($3, ''), Color = NULLIF($4, ''),
+						Owner_ID = NULLIF($5::int, 0), Updated_UTC = UTC_Now()
+					WHERE ID = $1`, rowID, next.Name, next.Icon, next.Color, next.Owner)
+				return ownerErr(err, next.Owner)
+			}
+			if !isNoRows(err) {
+				return err
+			}
+			if p.Name == nil {
+				return verr("name is required to create entity %s", id)
+			}
+			if attempt > 0 {
+				return fmt.Errorf("entity %s was made and deleted again while this request was creating it", id)
+			}
+			source := SourcePhone
+			if p.Source != nil && *p.Source != "" {
+				source = *p.Source
+			}
+			icon, color := "", ""
+			if p.Icon != nil {
+				icon = *p.Icon
+			}
+			if p.Color != nil {
+				color = *p.Color
+			}
+			owner := NoOwner
+			if p.Owner != nil {
+				owner = *p.Owner
+			}
+			// Two requests may be making the same entity at once (a phone
+			// retrying): the second one's INSERT waits for the first and
+			// then does nothing, and the loop treats what is there as
+			// existing.
+			tag, err := tx.Exec(ctx, `INSERT INTO Entities (Key, Name, Source, Icon, Color, Owner_ID)
+				VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6::int, 0)) ON CONFLICT (Key) DO NOTHING`,
+				id, *p.Name, source, icon, color, owner)
+			if err != nil {
+				return ownerErr(err, owner)
+			}
+			if tag.RowsAffected() == 1 {
+				return nil
 			}
 		}
+	})
+	if err != nil {
+		return nil, refused(err)
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return s.GetEntity(id)
+	return s.GetEntity(ctx, id)
 }
 
-const entityCols = `id, name, source, icon, color, created_at, updated_at`
+const entityCols = `e.ID, e.Key, e.Name, e.Source, COALESCE(e.Icon, ''), COALESCE(e.Color, ''), e.Owner_ID, e.Created_UTC, e.Updated_UTC`
 
-type scanner interface{ Scan(dest ...any) error }
+// noUser is the refusal of an owner the portal does not have.
+func noUser(id int64) error { return verr("owner_id: there is no user %d", id) }
 
-func scanEntity(r scanner) (*Entity, error) {
-	var e Entity
-	if err := r.Scan(&e.ID, &e.Name, &e.Source, &e.Icon, &e.Color, &e.CreatedAt, &e.UpdatedAt); err != nil {
-		return nil, err
+// ownerErr turns the database's refusal of an owner (the foreign key to the
+// portal's users) into the validation error it is.
+func ownerErr(err error, owner int64) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23503" && pg.ConstraintName == "fk_entities_owner_id" {
+		return noUser(owner)
 	}
-	e.CreatedAt, e.UpdatedAt = outTS(e.CreatedAt), outTS(e.UpdatedAt)
-	return &e, nil
+	return err
+}
+
+// scanEntity reads entityCols; the first value is the row's own number.
+func scanEntity(r pgx.Row) (int32, *Entity, error) {
+	var rowID int32
+	var e Entity
+	var created, updated time.Time
+	if err := r.Scan(&rowID, &e.ID, &e.Name, &e.Source, &e.Icon, &e.Color, &e.OwnerID, &created, &updated); err != nil {
+		return 0, nil, err
+	}
+	e.CreatedAt, e.UpdatedAt = stamp(created), stamp(updated)
+	return rowID, &e, nil
+}
+
+// rowID is the number of the entity with this key in q, locked as lock says
+// ("" for not at all); ErrNotFound when there is none.
+func rowID(ctx context.Context, q querier, key, lock string) (int32, error) {
+	var id int32
+	err := q.QueryRow(ctx, `SELECT ID FROM Entities WHERE Key = $1 `+lock, key).Scan(&id)
+	if isNoRows(err) {
+		return 0, ErrNotFound
+	}
+	return id, err
 }
 
 // GetEntity returns the entity with its latest fix.
-func (s *Store) GetEntity(id string) (*Entity, error) {
-	e, err := scanEntity(s.db.QueryRow(`SELECT `+entityCols+` FROM entities WHERE id = ?`, id))
-	if errors.Is(err, sql.ErrNoRows) {
+func (s *Store) GetEntity(ctx context.Context, id string) (*Entity, error) {
+	row, e, err := scanEntity(s.Pool.QueryRow(ctx, `SELECT `+entityCols+` FROM Entities e WHERE e.Key = $1`, id))
+	if isNoRows(err) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	e.Latest, err = latestFix(s.db, id)
+	e.Latest, err = latestFix(ctx, s.Pool, row, e.ID)
 	return e, err
 }
 
 // ListEntities returns every entity, ordered by name then id, each with its
 // latest fix.
-func (s *Store) ListEntities() ([]Entity, error) {
-	rows, err := s.db.Query(`SELECT ` + entityCols + ` FROM entities ORDER BY name COLLATE NOCASE, id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+func (s *Store) ListEntities(ctx context.Context) ([]Entity, error) {
 	out := []Entity{}
-	for rows.Next() {
-		e, err := scanEntity(rows)
+	// Both queries see the same data: an entity deleted between them would
+	// otherwise be listed without the fix it had.
+	err := pgx.BeginTxFunc(ctx, s.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+entityCols+` FROM Entities e ORDER BY lower(e.Name), e.Key`)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, *e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	// One query for every entity's latest fix, joined in Go.
-	latest, err := s.db.Query(`SELECT ` + fixCols + ` FROM fixes f WHERE f.id =
-		(SELECT id FROM fixes WHERE entity_id = f.entity_id ORDER BY received_at DESC, id DESC LIMIT 1)`)
+		at := map[int32]int{} // the row's number -> its place in out
+		for rows.Next() {
+			row, e, err := scanEntity(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			at[row] = len(out)
+			out = append(out, *e)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// Every entity's latest fix in one query: for each entity, the end of
+		// its part of the index.
+		rows, err = tx.Query(ctx, `SELECT e.ID, `+fixCols+`
+			FROM Entities e CROSS JOIN LATERAL (
+				SELECT * FROM Fixes WHERE Entity_ID = e.ID ORDER BY Received_UTC DESC, ID DESC LIMIT 1) f`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row int32
+			f, err := scanFix(rows, &row)
+			if err != nil {
+				return err
+			}
+			if i, ok := at[row]; ok {
+				f.EntityID = out[i].ID
+				out[i].Latest = f
+			}
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer latest.Close()
-	byEntity := map[string]*Fix{}
-	for latest.Next() {
-		f, err := scanFix(latest)
-		if err != nil {
-			return nil, err
-		}
-		byEntity[f.EntityID] = f
-	}
-	if err := latest.Err(); err != nil {
-		return nil, err
-	}
-	for i := range out {
-		out[i].Latest = byEntity[out[i].ID]
 	}
 	return out, nil
 }
 
 // ---------------------------------------------------------------- fixes
 
-const fixCols = `f.id, f.entity_id, f.received_at, f.device_time, f.lat, f.lon,
-	f.accuracy_m, f.altitude_m, f.speed_mps, f.heading_deg, f.battery_pct, f.metadata`
+// fixCols are a fix's columns as scanFix reads them, of a row called f. The
+// numbers leave as float8: they are JSON numbers to the clients.
+const fixCols = `f.ID, f.Received_UTC, f.Device_UTC, f.Latitude::float8, f.Longitude::float8,
+	f.Accuracy_Meters::float8, f.Altitude_Meters::float8, f.Speed_MPS::float8, f.Heading_Degrees::float8,
+	f.Battery_Percent, f.Metadata`
 
-func scanFix(r scanner) (*Fix, error) {
+// scanFix reads fixCols, after whatever columns before go into. The entity's
+// id is the caller's to fill in.
+func scanFix(r pgx.Row, before ...any) (*Fix, error) {
 	var f Fix
-	var meta *string
-	if err := r.Scan(&f.ID, &f.EntityID, &f.ReceivedAt, &f.DeviceTime, &f.Lat, &f.Lon,
-		&f.AccuracyM, &f.AltitudeM, &f.SpeedMps, &f.HeadingDeg, &f.BatteryPct, &meta); err != nil {
+	var received time.Time
+	var device *time.Time
+	var battery *int16
+	var meta []byte
+	dest := append(before, &f.ID, &received, &device, &f.Lat, &f.Lon,
+		&f.AccuracyM, &f.AltitudeM, &f.SpeedMps, &f.HeadingDeg, &battery, &meta)
+	if err := r.Scan(dest...); err != nil {
 		return nil, err
 	}
-	f.ReceivedAt = outTS(f.ReceivedAt)
-	if f.DeviceTime != nil {
-		t := outTS(*f.DeviceTime)
-		f.DeviceTime = &t
+	f.ReceivedAt = stamp(received)
+	f.DeviceTime = stampPtr(device)
+	if battery != nil {
+		b := int(*battery)
+		f.BatteryPct = &b
 	}
 	if meta != nil {
-		f.Metadata = json.RawMessage(*meta)
+		// As the clients sent it: without the spaces jsonb's text form has.
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, meta); err != nil {
+			return nil, fmt.Errorf("fix %d: metadata: %w", f.ID, err)
+		}
+		f.Metadata = buf.Bytes()
 	}
 	return &f, nil
 }
 
-type querier interface {
-	QueryRow(query string, args ...any) *sql.Row
-}
-
-// latestFix returns the entity's most recent fix: the greatest received_at,
-// and among equals (a batch shares one receive time) the greatest id.
-func latestFix(q querier, entityID string) (*Fix, error) {
-	f, err := scanFix(q.QueryRow(`SELECT `+fixCols+` FROM fixes f WHERE f.entity_id = ?
-		ORDER BY f.received_at DESC, f.id DESC LIMIT 1`, entityID))
-	if errors.Is(err, sql.ErrNoRows) {
+// latestFix returns the most recent fix of the entity whose row is number
+// row and whose id is key: the greatest received_at, and among equals (a
+// batch shares one receive time) the greatest id.
+func latestFix(ctx context.Context, q querier, row int32, key string) (*Fix, error) {
+	f, err := scanFix(q.QueryRow(ctx, `SELECT `+fixCols+` FROM Fixes f WHERE f.Entity_ID = $1
+		ORDER BY f.Received_UTC DESC, f.ID DESC LIMIT 1`, row))
+	if isNoRows(err) {
 		return nil, nil
 	}
-	return f, err
+	if err != nil {
+		return nil, err
+	}
+	f.EntityID = key
+	return f, nil
 }
 
 // fixRow is a validated NewFix in its stored form.
 type fixRow struct {
 	NewFix
-	deviceTime *string
+	deviceTime *time.Time
 	metadata   *string
 }
+
+// hasNUL reports whether the JSON value v has a NUL character in a string
+// or a key, which jsonb cannot hold.
+func hasNUL(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return strings.ContainsRune(v, 0)
+	case []any:
+		for _, x := range v {
+			if hasNUL(x) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, x := range v {
+			if strings.ContainsRune(k, 0) || hasNUL(x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CleanMetadata brings a fix's metadata into its stored form: nil for none
+// (empty, or the JSON null), else the JSON object, compact. What is not a
+// JSON object, or has a NUL character in it, is an error.
+func CleanMetadata(raw json.RawMessage) (*string, error) {
+	m := bytes.TrimSpace(raw)
+	if len(m) == 0 || bytes.Equal(m, []byte("null")) {
+		return nil, nil
+	}
+	var buf bytes.Buffer
+	if m[0] != '{' || json.Compact(&buf, m) != nil {
+		return nil, verr("metadata must be a JSON object or null")
+	}
+	// Only when there is an escape that could be one: decoding every fix's
+	// metadata to look would cost more than everything else done with it.
+	if bytes.Contains(m, []byte(`\u0000`)) {
+		var v any
+		dec := json.NewDecoder(bytes.NewReader(m))
+		dec.UseNumber()
+		if err := dec.Decode(&v); err != nil || hasNUL(v) {
+			return nil, verr("metadata must not contain NUL characters")
+		}
+	}
+	s := buf.String()
+	return &s, nil
+}
+
+// within reports whether v is a number no further from zero than limit.
+func within(v, limit float64) bool { return !math.IsNaN(v) && math.Abs(v) <= limit }
 
 func (in *NewFix) validate() (fixRow, error) {
 	r := fixRow{NewFix: *in}
@@ -501,43 +568,44 @@ func (in *NewFix) validate() (fixRow, error) {
 		if err != nil {
 			return r, verr("device_time must be an RFC 3339 timestamp")
 		}
-		s := t.Format(tsLayout)
-		r.deviceTime = &s
+		t = t.Truncate(time.Second)
+		r.deviceTime = &t
 	}
-	if in.Lat < -90 || in.Lat > 90 {
+	if !within(in.Lat, 90) {
 		return r, verr("lat must be between -90 and 90")
 	}
-	if in.Lon < -180 || in.Lon > 180 {
+	if !within(in.Lon, 180) {
 		return r, verr("lon must be between -180 and 180")
 	}
-	if in.AccuracyM != nil && *in.AccuracyM < 0 {
-		return r, verr("accuracy_m must not be negative")
+	if in.AccuracyM != nil && (*in.AccuracyM < 0 || !within(*in.AccuracyM, MaxMeters)) {
+		return r, verr("accuracy_m must be between 0 and %d", MaxMeters)
 	}
-	if in.SpeedMps != nil && *in.SpeedMps < 0 {
-		return r, verr("speed_mps must not be negative")
+	if in.AltitudeM != nil && !within(*in.AltitudeM, MaxMeters) {
+		return r, verr("altitude_m must be between -%d and %d", MaxMeters, MaxMeters)
 	}
-	if in.HeadingDeg != nil && (*in.HeadingDeg < 0 || *in.HeadingDeg > 360) {
+	if in.SpeedMps != nil && (*in.SpeedMps < 0 || !within(*in.SpeedMps, MaxMPS)) {
+		return r, verr("speed_mps must be between 0 and %d", MaxMPS)
+	}
+	if in.HeadingDeg != nil && (*in.HeadingDeg < 0 || !within(*in.HeadingDeg, 360)) {
 		return r, verr("heading_deg must be between 0 and 360")
 	}
 	if in.BatteryPct != nil && (*in.BatteryPct < 0 || *in.BatteryPct > 100) {
 		return r, verr("battery_pct must be between 0 and 100")
 	}
-	if m := bytes.TrimSpace(in.Metadata); len(m) > 0 && !bytes.Equal(m, []byte("null")) {
-		var buf bytes.Buffer
-		if m[0] != '{' || json.Compact(&buf, m) != nil {
-			return r, verr("metadata must be a JSON object or null")
-		}
-		s := buf.String()
-		r.metadata = &s
+	meta, err := CleanMetadata(in.Metadata)
+	if err != nil {
+		return r, err
 	}
+	r.metadata = meta
 	return r, nil
 }
 
 // InsertFixes records fixes for an entity in one transaction, each stamped
-// with the server's receive time, and returns the number accepted and the
-// entity's latest fix afterwards. Every fix is validated first; if any is
-// invalid nothing is inserted. The batch is limited to MaxBatch.
-func (s *Store) InsertFixes(entityID string, fixes []NewFix) (int, *Fix, error) {
+// with the server's receive time (the same for all of them), and returns the
+// number accepted and the entity's latest fix afterwards. Every fix is
+// validated first; if any is invalid nothing is inserted. The batch is
+// limited to MaxBatch.
+func (s *Store) InsertFixes(ctx context.Context, entityID string, fixes []NewFix) (int, *Fix, error) {
 	if len(fixes) == 0 {
 		return 0, nil, verr("at least one fix is required")
 	}
@@ -552,33 +620,32 @@ func (s *Store) InsertFixes(entityID string, fixes []NewFix) (int, *Fix, error) 
 		}
 		rows[i] = r
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, nil, err
-	}
-	defer tx.Rollback()
-	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM entities WHERE id = ?`, entityID).Scan(&n); err != nil {
-		return 0, nil, err
-	}
-	if n == 0 {
-		return 0, nil, ErrNotFound
-	}
-	ts := now()
-	for _, r := range rows {
-		if _, err := tx.Exec(`INSERT INTO fixes (entity_id, received_at, device_time, lat, lon,
-			accuracy_m, altitude_m, speed_mps, heading_deg, battery_pct, metadata)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			entityID, ts, r.deviceTime, r.Lat, r.Lon,
-			r.AccuracyM, r.AltitudeM, r.SpeedMps, r.HeadingDeg, r.BatteryPct, r.metadata); err != nil {
-			return 0, nil, err
+	var latest *Fix
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		// The lock keeps the entity from being deleted under the batch.
+		row, err := rowID(ctx, tx, entityID, "FOR KEY SHARE")
+		if err != nil {
+			return err
 		}
-	}
-	latest, err := latestFix(tx, entityID)
+		// One round trip for the whole batch; the fixes get their ids in
+		// this order.
+		batch := &pgx.Batch{}
+		for _, r := range rows {
+			batch.Queue(`INSERT INTO Fixes (Entity_ID, Device_UTC, Latitude, Longitude,
+				Accuracy_Meters, Altitude_Meters, Speed_MPS, Heading_Degrees, Battery_Percent, Metadata)
+				VALUES ($1, $2::timestamp, $3::float8, $4::float8, $5::float8, $6::float8, $7::float8, $8::float8, $9::int, $10::jsonb)`,
+				row, r.deviceTime, r.Lat, r.Lon, r.AccuracyM, r.AltitudeM, r.SpeedMps, r.HeadingDeg, r.BatteryPct, r.metadata)
+		}
+		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+			return err
+		}
+		latest, err = latestFix(ctx, tx, row, entityID)
+		return err
+	})
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, refused(err)
 	}
-	return len(rows), latest, tx.Commit()
+	return len(rows), latest, nil
 }
 
 // FixQuery selects a slice of an entity's history. From is inclusive and To
@@ -592,33 +659,30 @@ type FixQuery struct {
 
 // ListFixes returns the entity's fixes matching q, oldest first (received_at
 // then id).
-func (s *Store) ListFixes(entityID string, q FixQuery) ([]Fix, error) {
+func (s *Store) ListFixes(ctx context.Context, entityID string, q FixQuery) ([]Fix, error) {
 	if q.Limit == 0 {
 		q.Limit = DefaultLimit
 	}
 	if q.Limit < 1 || q.Limit > MaxLimit {
 		return nil, verr("limit must be between 1 and %d", MaxLimit)
 	}
-	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM entities WHERE id = ?`, entityID).Scan(&n); err != nil {
+	row, err := rowID(ctx, s.Pool, entityID, "")
+	if err != nil {
 		return nil, err
 	}
-	if n == 0 {
-		return nil, ErrNotFound
-	}
-	query := `SELECT ` + fixCols + ` FROM fixes f WHERE f.entity_id = ?`
-	args := []any{entityID}
+	query := `SELECT ` + fixCols + ` FROM Fixes f WHERE f.Entity_ID = $1`
+	args := []any{row}
 	if !q.From.IsZero() {
-		query += ` AND f.received_at >= ?`
-		args = append(args, q.From.UTC().Format(tsLayout))
+		args = append(args, q.From.UTC())
+		query += fmt.Sprintf(` AND f.Received_UTC >= $%d::timestamp`, len(args))
 	}
 	if !q.To.IsZero() {
-		query += ` AND f.received_at < ?`
-		args = append(args, q.To.UTC().Format(tsLayout))
+		args = append(args, q.To.UTC())
+		query += fmt.Sprintf(` AND f.Received_UTC < $%d::timestamp`, len(args))
 	}
-	query += ` ORDER BY f.received_at, f.id LIMIT ?`
 	args = append(args, q.Limit)
-	rows, err := s.db.Query(query, args...)
+	query += fmt.Sprintf(` ORDER BY f.Received_UTC, f.ID LIMIT $%d`, len(args))
+	rows, err := s.Pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -629,7 +693,171 @@ func (s *Store) ListFixes(entityID string, q FixQuery) ([]Fix, error) {
 		if err != nil {
 			return nil, err
 		}
+		f.EntityID = entityID
 		out = append(out, *f)
+	}
+	return out, rows.Err()
+}
+
+// ---------------------------------------------------------------- deleting
+
+// MaxDeleteIDs is the most fix ids one FixSelector may name.
+const MaxDeleteIDs = 100000
+
+// FixSelector says which fixes a count or a delete is about. The conditions
+// that are set must all hold:
+//
+//   - EntityID: the fixes of this entity ("" = of any entity);
+//   - IDs: these fixes, by id;
+//   - From (inclusive) and To (exclusive): received in this range, as in
+//     FixQuery; the zero time is unbounded.
+//
+// A selector that names no IDs and no bound selects nothing unless All is
+// set: "every fix of the entity" (or, without an EntityID, every fix there
+// is) has to be asked for in so many words.
+type FixSelector struct {
+	EntityID string
+	IDs      []int64
+	From     time.Time
+	To       time.Time
+	All      bool
+}
+
+func (sel FixSelector) validate() error {
+	if len(sel.IDs) > MaxDeleteIDs {
+		return verr("at most %d ids per request", MaxDeleteIDs)
+	}
+	if !sel.From.IsZero() && !sel.To.IsZero() && !sel.From.Before(sel.To) {
+		return verr("from must be before to")
+	}
+	if len(sel.IDs) == 0 && sel.From.IsZero() && sel.To.IsZero() && !sel.All {
+		return verr("nothing selected: give ids, from and/or to, or all")
+	}
+	return nil
+}
+
+// run counts the selected fixes inside tx, or with del deletes them, and
+// returns how many that was. An EntityID that names no entity is
+// ErrNotFound.
+func (sel FixSelector) run(ctx context.Context, tx pgx.Tx, del bool) (int64, error) {
+	cond := []string{"true"}
+	var args []any
+	add := func(sql string, arg any) {
+		args = append(args, arg)
+		cond = append(cond, fmt.Sprintf(sql, len(args)))
+	}
+	if sel.EntityID != "" {
+		row, err := rowID(ctx, tx, sel.EntityID, "")
+		if err != nil {
+			return 0, err
+		}
+		add("Entity_ID = $%d", row)
+	}
+	if len(sel.IDs) > 0 {
+		add("ID = ANY($%d::bigint[])", sel.IDs) // an id given twice is one fix
+	}
+	if !sel.From.IsZero() {
+		add("Received_UTC >= $%d::timestamp", sel.From.UTC())
+	}
+	if !sel.To.IsZero() {
+		add("Received_UTC < $%d::timestamp", sel.To.UTC())
+	}
+	where := strings.Join(cond, " AND ")
+	if del {
+		tag, err := tx.Exec(ctx, `DELETE FROM Fixes WHERE `+where, args...)
+		return tag.RowsAffected(), err
+	}
+	var n int64
+	err := tx.QueryRow(ctx, `SELECT count(*) FROM Fixes WHERE `+where, args...).Scan(&n)
+	return n, err
+}
+
+// CountFixes returns how many fixes sel selects: what DeleteFixes would
+// delete.
+func (s *Store) CountFixes(ctx context.Context, sel FixSelector) (int64, error) {
+	return s.selected(ctx, sel, false)
+}
+
+// DeleteFixes deletes the fixes sel selects, in one transaction, and returns
+// how many that was. The entities stay, also one left without any fix. An
+// EntityID that names no entity is ErrNotFound; an id that names no fix (or
+// a fix of another entity than EntityID) is passed over.
+func (s *Store) DeleteFixes(ctx context.Context, sel FixSelector) (int64, error) {
+	return s.selected(ctx, sel, true)
+}
+
+func (s *Store) selected(ctx context.Context, sel FixSelector, del bool) (int64, error) {
+	if err := sel.validate(); err != nil {
+		return 0, err
+	}
+	var n int64
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) (err error) {
+		n, err = sel.run(ctx, tx, del)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// DeleteEntity deletes the entity and every fix of it, and returns how many
+// fixes that was. A phone whose entity is deleted makes it again, without
+// its history, the next time it reports (the app re-creates an entity the
+// server no longer knows).
+func (s *Store) DeleteEntity(ctx context.Context, id string) (int64, error) {
+	var n int64
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		// Waits for a batch of fixes that is arriving; one that comes after
+		// finds no entity.
+		row, err := rowID(ctx, tx, id, "FOR UPDATE")
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM Fixes WHERE Entity_ID = $1`, row)
+		if err != nil {
+			return err
+		}
+		n = tag.RowsAffected()
+		_, err = tx.Exec(ctx, `DELETE FROM Entities WHERE ID = $1`, row)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// ---------------------------------------------------------------- statistics
+
+// EntityStats is how much history an entity has. First and Last are the
+// receive times of its oldest and newest fix (nil without any).
+type EntityStats struct {
+	ID    string  `json:"id"`
+	Fixes int64   `json:"fixes"`
+	First *string `json:"first_received_at"`
+	Last  *string `json:"last_received_at"`
+}
+
+// Stats returns the fix count and time span of every entity, in the order of
+// ListEntities.
+func (s *Store) Stats(ctx context.Context) ([]EntityStats, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT e.Key, count(f.ID), min(f.Received_UTC), max(f.Received_UTC)
+		FROM Entities e LEFT JOIN Fixes f ON f.Entity_ID = e.ID
+		GROUP BY e.ID ORDER BY lower(e.Name), e.Key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []EntityStats{}
+	for rows.Next() {
+		var st EntityStats
+		var first, last *time.Time
+		if err := rows.Scan(&st.ID, &st.Fixes, &first, &last); err != nil {
+			return nil, err
+		}
+		st.First, st.Last = stampPtr(first), stampPtr(last)
+		out = append(out, st)
 	}
 	return out, rows.Err()
 }

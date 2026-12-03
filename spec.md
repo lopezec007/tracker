@@ -108,18 +108,19 @@ The server service must:
 - Store entity display names, icons and colours so a rename or icon change
   sent by a phone propagates to every other client on its next poll. A PUT
   leaves absent fields unchanged.
-- Identify itself with a `server_id` (a UUID made once per database and
-  kept in it) in `GET /api/version`, alongside `"app": "tracker"`.
+- Identify itself with a `server_id` (a UUID made once per installation and
+  kept in its database; moving the data to another database keeps it) in
+  `GET /api/version`, alongside `"app": "tracker"`.
 - Be extensible for future data sources (APRS, live aircraft, ...). Concretely:
   every entity has a `source` (e.g. `phone`, `aprs`, `adsb`), the fix schema is
   shared by all sources with nullable fields for what a source cannot provide,
   and the metadata field holds source-specific extras. New sources are added
   as ingesters inside the same binary writing through the same store; the
   HTTP API is source-agnostic.
-- Keep all data in a single SQLite file (WAL mode) in the systemd state
-  directory, so it is easily backed up by Restic exactly as planner is (see
-  planner's README "Backup": `sqlite3 .backup` snapshot or copying the db with
-  its `-wal` companion).
+- Keep all data in the Burrow portal's PostgreSQL database, in a schema of
+  its own (`Tracker`), so that it is backed up with everything else there
+  (since 0.2.0; see "Database" below. Before that it was a single SQLite
+  file in the systemd state directory).
 - Expose a plain HTTP + JSON API; no WebSockets or SSE. Polling from the app
   is sufficient for single-digit-minute latency.
 
@@ -132,6 +133,9 @@ Fix: `entity_id`, `received_at` (server, authoritative), `device_time`,
 `lat`, `lon`, `accuracy_m`, `altitude_m`, `speed_mps`, `heading_deg`,
 `battery_pct`, `metadata` (JSON object). All but `entity_id`, `received_at`,
 `lat`, `lon` are nullable.
+
+These are the API's names. The tables and columns behind them are named and
+typed as the rest of Burrow's database is (see "Database").
 
 ## API (sketch; the implementer may refine)
     GET  /api/version                       {app, server_id, version, date, build}
@@ -149,14 +153,16 @@ Mirror planner's choices and conventions; where this spec is silent, do what
 planner does.
 
 **Server**
-- Go (1.26+), single `main.go` plus `internal/store` (SQLite persistence) and
-  `internal/api` (JSON handlers). SQLite via `modernc.org/sqlite` (pure Go)
-  so the binary builds with `CGO_ENABLED=0` and runs on any x86-64 Debian.
-- Flags `-addr` and `-db`, also settable as `TRACKER_ADDR` and `TRACKER_DB`;
-  `-version` prints version, date and git build id. Schema migrations run at
-  start-up, writing a `.bak-<timestamp>-v<n>` copy first.
+- Go (1.26+), single `main.go` plus `internal/store` (persistence) and
+  `internal/api` (JSON handlers). Pure Go, so the binary builds with
+  `CGO_ENABLED=0` and runs on any x86-64 Debian. (PostgreSQL through
+  Burrow's `db` package since 0.2.0; `modernc.org/sqlite` remains only to
+  read a 0.1.x file when importing it.)
+- Flags `-addr` and `-db`, also settable as `TRACKER_ADDR` and
+  `TRACKER_DATABASE_URL`; `-version` prints version, date and git build id.
+  Schema migrations run at start-up, after a dump of the schema as it was.
 - `Makefile` with `build`, `test` (vet + unit tests), `run` (dev server on a
-  local `dev.db`), `dist` (static linux/amd64 binary), `install`, `clean`,
+  scratch database), `dist` (static linux/amd64 binary), `install`, `clean`,
   and the `android*` targets.
 - `deploy/`: `tracker.service` (same hardening as planner's unit:
   `StateDirectory=tracker`, `ProtectSystem=strict`, dedicated `tracker`
@@ -164,8 +170,9 @@ planner does.
   `tracker.env.example`, an idempotent `install.sh` (build or take a prebuilt
   binary, create user, install binary and unit, create env file only if
   absent, enable and restart, print the URL) and `uninstall.sh` that leaves
-  data and config in place. Binary at `/usr/local/bin/tracker`, data at
-  `/var/lib/tracker/tracker.db`, config at `/etc/tracker/tracker.env`.
+  data and config in place. Binary at `/usr/local/bin/tracker`, config at
+  `/etc/tracker/tracker.env`, data in schema `tracker` of the database
+  `burrow` (until 0.2.0: `/var/lib/tracker/tracker.db`).
 - README sections mirroring planner's: build and run, deploying on Debian
   (install, configuration, where the data lives, upgrade, backup, uninstall),
   development layout, API summary.
@@ -186,11 +193,69 @@ planner does.
   about).
 - JVM unit tests for the queue/sync logic and the fix model.
 
+# Web UI
+The server has a web UI that is an app in the adjacent `burrow` portal
+(`~/Git/burrow`), built from the UI elements that repository shares with its
+apps. It must:
+- Show the current position of every entity and all of the historical
+  positions of any entity, on a map and as a list.
+- Let the user delete any subset of the recorded data: single fixes, the
+  fixes in an area of the map, the fixes of a range of days, all of an
+  entity's fixes, an entity itself, and by date across all entities. Deleting
+  is always confirmed first, with the number of fixes it comes to.
+- Use OpenStreetMap as the basemap.
+
+How it fits in:
+- The web UI is behind Burrow's login: it listens on a unix socket that only
+  the portal reaches (`-web-addr`, `TRACKER_WEB_ADDR`) and is served by the
+  portal under `/tracker/`. The phones do not go through the portal; their
+  API stays on its own port, unchanged, and cannot delete.
+- An entity can have an owner, one of the portal's users, set in the web UI
+  (a phone reports without logging in, so it starts as nobody's). The owner
+  is information, not access control: every portal user sees and can delete
+  everything, as in Burrow's other apps.
+- Who is logged in (name, colour, admin) is read from the portal's users in
+  the shared database.
+- No build step for the front end: plain ES modules and CSS embedded in the
+  binary, with the map library (Leaflet) vendored.
+
+# Database
+Since 0.2.0 the tracker is built on Burrow 0.5.0 and keeps its data where
+Burrow's other apps keep theirs:
+- In the portal's PostgreSQL database (`burrow`), in a new schema `Tracker`
+  owned by a database role of the same name, reached over the local socket
+  with the search path `tracker, core`. Burrow must therefore be installed
+  first; the tracker no longer runs without it.
+- Named and typed as that database already is: `Capitalized_Snake_Case`
+  tables and columns, unquoted; `ID` surrogate keys and `<Table>_ID`
+  references; `PK_`/`UN_`/`FK_`/`CK_`/`IX_` constraint names; `varchar(n)`;
+  `*_UTC` columns of `timestamp(0)` defaulting to the schema's `UTC_Now()`;
+  `numeric(p,s)` for measurements, with the unit in the column's name
+  (`Accuracy_Meters`); `char(7)` colours, null for none; `jsonb` checked to
+  be an object; a `Settings (ID, Name, Value)` table; numbered migrations
+  that are never edited, recorded in the schema's `Schema_Migrations`, with
+  a dump of the schema before one is applied.
+- Entities are tied to the portal's users: `Entities.Owner_ID` is a foreign
+  key to `Core.Users`, nullable, declared as the other apps declare their
+  owners (so the portal will not delete a user who still owns an entity).
+- What follows from those types is accepted: times are whole seconds,
+  positions keep seven decimal places of a degree and other measurements
+  two, and what a column cannot hold is refused as invalid. The API's shape
+  and names do not change, and the Android app needs no update.
+- An existing installation is moved once, by `deploy/migrate-to-burrow.sh`:
+  every entity and fix, each fix under the id it had, and the `server_id`,
+  so that the phones still recognise their tracker. The SQLite file is
+  copied aside first and is not deleted.
+- Deleting removes rows; it does not scrub the disk (the SQLite build
+  overwrote freed pages; PostgreSQL has no such thing, and the documentation
+  must not claim it).
+
 # Misc
-- No auth or encryption is needed; the whole system runs on a private network
-  and VPN (WireGuard).
+- No auth or encryption is needed for the phones' API; the whole system runs
+  on a private network and VPN (WireGuard). The web UI's login and HTTPS are
+  Burrow's.
 - Scale is tiny: single-digit users, a fix every few minutes each. Correctness
   and simplicity over performance.
-- No web UI is needed for now.
+- The server has a web UI (added in 0.2.0; see "Web UI" below).
 - Any language or tech stack may be used, but the planner stack above is the
   default and should be used unless there is a strong reason not to.

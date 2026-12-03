@@ -2,28 +2,74 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"tracker/internal/store"
+	"tracker/internal/testdb"
 )
 
-func setup(t *testing.T) *httptest.Server {
+var ctx = context.Background()
+
+// pool is the database of the test that is running (they run one at a
+// time): what a test arranges beside the API goes through it.
+var pool *pgxpool.Pool
+
+// newServer makes a server over a fresh, migrated schema, dropped when the
+// test ends. It skips the test when TRACKER_TEST_DATABASE_URL is not set.
+func newServer(t *testing.T, version, date string) *Server {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	st := testdb.New(t)
+	pool = st.Pool
+	s, err := New(ctx, st, version, date, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.Close() })
-	srv := httptest.NewServer(Handler(st, "0.1.0", "2026-10-22", "test"))
+	return s
+}
+
+func setup(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(newServer(t, "0.1.0", "2026-10-22").Handler())
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// spread moves the receive times of entity id's fixes a minute apart, in
+// the order they arrived, after every other fix there is, and returns them.
+// (The server stamps a fix with its clock, to the second: fixes posted one
+// after the other share a receive time, and a test of ranges needs them
+// apart.)
+func spread(t *testing.T, srv *httptest.Server, id string) []string {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `
+		UPDATE Fixes f SET Received_UTC = s.Start + n.I * interval '1 minute'
+		  FROM (SELECT x.ID, row_number() OVER (ORDER BY x.ID) AS I
+		          FROM Fixes x JOIN Entities e ON e.ID = x.Entity_ID WHERE e.Key = $1) n,
+		       (SELECT COALESCE(max(x.Received_UTC), timestamp '2026-10-22 18:00:00') AS Start
+		          FROM Fixes x JOIN Entities e ON e.ID = x.Entity_ID WHERE e.Key <> $1) s
+		 WHERE f.ID = n.ID`, id); err != nil {
+		t.Fatalf("spread %s: %v", id, err)
+	}
+	var fixes []struct {
+		ReceivedAt string `json:"received_at"`
+	}
+	if c, body := call(t, srv, "GET", "/api/entities/"+id+"/fixes", nil, &fixes); c != 200 {
+		t.Fatalf("fixes of %s: %d %s", id, c, body)
+	}
+	out := make([]string, len(fixes))
+	for i, f := range fixes {
+		out[i] = f.ReceivedAt
+	}
+	return out
 }
 
 // call sends body (a string is sent verbatim, anything else as JSON) and
@@ -184,8 +230,13 @@ func TestEntityAndFixLifecycle(t *testing.T) {
 		t.Fatalf("first fix: %v", f)
 	}
 
-	// Rename propagates; source stays; updated_at moves.
-	time.Sleep(2 * time.Millisecond)
+	// Rename propagates; source stays; updated_at moves. (Times are whole
+	// seconds: the entity is put a minute into the past, so that a change
+	// now shows.)
+	if _, err := pool.Exec(ctx, `UPDATE Entities SET Created_UTC = Created_UTC - interval '1 minute', Updated_UTC = Updated_UTC - interval '1 minute'`); err != nil {
+		t.Fatal(err)
+	}
+	call(t, srv, "GET", "/api/entities/phone-1", nil, &e)
 	var re map[string]any
 	call(t, srv, "PUT", "/api/entities/phone-1", map[string]any{"name": "Evan L"}, &re)
 	if re["name"] != "Evan L" || re["source"] != "phone" || re["updated_at"] == e["updated_at"] || re["created_at"] != e["created_at"] {
@@ -269,15 +320,10 @@ func TestErrors(t *testing.T) {
 func TestFixRangeQuery(t *testing.T) {
 	srv := setup(t)
 	call(t, srv, "PUT", "/api/entities/p", map[string]any{"name": "P"}, nil)
-	var stamps []string
 	for i := 0; i < 3; i++ {
-		var res struct {
-			Latest map[string]any `json:"latest"`
-		}
-		call(t, srv, "POST", "/api/entities/p/fixes", []map[string]any{{"lat": i, "lon": 0}}, &res)
-		stamps = append(stamps, res.Latest["received_at"].(string))
-		time.Sleep(2 * time.Millisecond)
+		call(t, srv, "POST", "/api/entities/p/fixes", []map[string]any{{"lat": i, "lon": 0}}, nil)
 	}
+	stamps := spread(t, srv, "p")
 	var fixes []map[string]any
 	path := "/api/entities/p/fixes?from=" + stamps[1] + "&to=" + stamps[2]
 	if c, _ := call(t, srv, "GET", path, nil, &fixes); c != 200 || len(fixes) != 1 || fixes[0]["lat"].(float64) != 1 {

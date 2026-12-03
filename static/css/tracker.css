@@ -1,0 +1,164 @@
+/* The tracker's own styles: the pages that are a map, the list of entities
+   beside it, the table of fixes under it, and Leaflet's controls and popups
+   in Burrow's colours. Everything else (the title bar, tables, buttons,
+   dialogs) is Burrow's (_ui/css/base.css) and is not redefined here. */
+
+/* ---------- a page that fills the window ----------
+   The Map and History pages do not scroll: they are as tall as the window
+   leaves under the title bar. The wrapper starts below the strip that fills
+   the gap under the title bar (base.css, main::before), which would
+   otherwise paint over its top edge. */
+.map-page, .history-page {
+  height: calc(100vh - var(--topbar-h, 49px) - 2 * var(--page-gap));
+  height: calc(100dvh - var(--topbar-h, 49px) - 2 * var(--page-gap));
+  min-height: 360px; padding-top: calc(1px + var(--gap-overlap));
+}
+
+/* ---------- the map ----------
+   z-index 0 makes the map a stacking context of its own: Leaflet numbers its
+   layers up to 1000, which would otherwise put them over the title bar,
+   menus and dialogs. */
+.map-box {
+  position: relative; z-index: 0; min-width: 0; min-height: 0;
+  border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--bg-alt);
+}
+.map-box.leaflet-container { font: inherit; font-size: 13px; }
+.map-box.selecting, .map-box.selecting .leaflet-interactive, .map-box.selecting .leaflet-grab { cursor: crosshair; }
+.leaflet-container a { color: var(--accent); }
+.leaflet-bar { border: 1px solid var(--border-strong) !important; box-shadow: var(--pop-shadow); }
+.leaflet-bar a, .leaflet-bar a:hover { background: var(--bg); color: var(--fg); border-bottom-color: var(--border); }
+.leaflet-bar a:hover { background: var(--bg-hover); }
+.leaflet-bar a.leaflet-disabled { background: var(--bg-alt); color: var(--fg-muted); }
+.leaflet-container .leaflet-control-attribution, .leaflet-control-scale-line {
+  background: color-mix(in srgb, var(--bg) 82%, transparent); color: var(--fg-muted);
+}
+.leaflet-control-scale-line { border-color: var(--border-strong); text-shadow: none; }
+.leaflet-popup-content-wrapper, .leaflet-popup-tip { background: var(--bg); color: var(--fg); box-shadow: var(--pop-shadow); }
+.leaflet-popup-content-wrapper { border-radius: var(--radius); }
+.leaflet-popup-content { margin: 10px 14px; font-size: 13px; line-height: 1.4; }
+.leaflet-container a.leaflet-popup-close-button { color: var(--fg-muted); }
+.leaflet-container a.leaflet-popup-close-button:hover { color: var(--fg); }
+.leaflet-container:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* A fix's details in a popup: a name, then label and value pairs. */
+.fix-popup-title { font-weight: 650; margin-bottom: 4px; }
+.fix-popup dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 12px; margin: 0; }
+.fix-popup dt { color: var(--fg-muted); }
+.fix-popup dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.fix-popup-link, .fix-popup-select { display: inline-block; margin-top: 8px; }
+.fix-popup-select { padding: 2px 10px; }
+
+/* ---------- the Map page: the entities beside the map ---------- */
+.map-page { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 12px; }
+.entity-side { min-height: 0; overflow-y: auto; }
+.entity-list { display: flex; flex-direction: column; gap: 6px; }
+.entity-list .empty { padding: 16px 8px; }
+.entity-item {
+  display: flex; align-items: flex-start; gap: 4px; width: 100%; padding: 8px 10px; text-align: left;
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.entity-item:hover:not(:disabled) { background: var(--bg-hover); }
+.entity-item[aria-current="true"] { border-color: var(--header-border); background: var(--header-bg); }
+.entity-item .dot { margin-top: 5px; width: 11px; height: 11px; }
+.entity-item-text { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 10px; flex: 1 1 auto; min-width: 0; }
+.entity-item-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.entity-item-age { color: var(--fg-muted); font-size: 12.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.entity-item-facts { grid-column: 1 / -1; color: var(--fg-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.entity-item.stale .entity-item-age { color: var(--orange); }
+.entity-item:disabled { opacity: 0.65; }
+@media (max-width: 800px) {
+  /* A narrow window: the map on top, the list under it. */
+  .map-page { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+  .entity-side { order: 1; max-height: 34vh; }
+}
+
+/* An entity on the map: a dot in its colour (an arrow on it when it is
+   moving) and its name. The icon itself has no size: its content is centred
+   on the position. */
+.entity-marker { overflow: visible; }
+.entity-marker-in { position: absolute; left: 0; top: 0; width: 0; height: 0; }
+.entity-dot {
+  position: absolute; left: -9px; top: -9px; width: 18px; height: 18px; border-radius: 50%;
+  border: 2.5px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+.entity-arrow {
+  position: absolute; left: -7px; top: -22px; width: 0; height: 0; transform-origin: 7px 22px;
+  border-left: 7px solid transparent; border-right: 7px solid transparent; border-bottom: 11px solid;
+  filter: drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.95));
+}
+.entity-name {
+  position: absolute; left: 14px; top: -11px; padding: 1px 7px; white-space: nowrap; font-size: 12.5px; font-weight: 600;
+  color: var(--fg); background: color-mix(in srgb, var(--bg) 90%, transparent); border: 1px solid var(--border-strong);
+  border-radius: 10px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+.entity-marker.stale .entity-dot { opacity: 0.6; }
+.entity-marker.stale .entity-name { color: var(--fg-muted); font-weight: 500; }
+
+/* ---------- the History page: the map, a line of facts, the fixes ---------- */
+.history-page { display: flex; flex-direction: column; gap: 8px; }
+.history-page .map-box { flex: 3 1 0; min-height: 180px; }
+.history-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-height: 28px; flex: 0 0 auto; }
+.history-bar .spacer { flex: 1; }
+.history-bar #history-summary { flex: 1 1 260px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-bar #history-summary + .spacer { display: none; }
+.history-bar button { display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px; white-space: nowrap; }
+.history-bar button.danger:not(:disabled) { color: var(--red); }
+.history-bar #history-selected { font-variant-numeric: tabular-nums; }
+.history-page > .empty { flex: 2 1 0; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.history-page > .empty p { margin: 0; }
+
+/* The fixes scroll in a box of their own, with the header band pinned to
+   its top rather than under the title bar; the rows are placed by their
+   number (only the ones in view exist), all the same height. */
+.fix-scroll {
+  flex: 2 1 0; min-height: 120px; overflow: auto; overscroll-behavior: contain;
+  border: 1px solid var(--border); border-radius: var(--radius);
+}
+.fix-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.fix-table { border: none; border-radius: 0; }
+.fix-table .row.header { top: 0; z-index: 2; min-height: 32px; }
+.fix-table .row.header::before { inset: 0 0 -1px 0; border-width: 0 0 1px; border-radius: 0; }
+.fix-body { position: relative; }
+.fix-row { position: absolute; left: 0; right: 0; height: 30px; min-height: 30px; border-top: none; border-bottom: 1px solid var(--border); cursor: pointer; }
+.fix-row:last-child { border-radius: 0; }
+.fix-row > * { padding-top: 0; padding-bottom: 0; font-variant-numeric: tabular-nums; }
+.fix-row.selected, .fix-row.selected:hover { background: color-mix(in srgb, var(--red) 13%, var(--bg)) !important; }
+.fix-row.focused { box-shadow: inset 3px 0 0 0 var(--accent); }
+.fix-table input[type="checkbox"] { width: 15px; height: 15px; margin: 0; cursor: pointer; }
+
+/* The History page's controls in the title bar. */
+.toolbar .history-entity { flex: 0 1 190px; min-width: 130px; }
+.toolbar .history-entity .combo-input { min-height: 30px; }
+.toolbar #range, .toolbar .history-days input { min-height: 30px; }
+.toolbar .history-days input { border-radius: 0; margin-left: -1px; }
+.toolbar .history-days input:first-child { border-radius: var(--radius) 0 0 var(--radius); margin-left: 0; }
+.toolbar .history-days input:last-child { border-radius: 0 var(--radius) var(--radius) 0; }
+.toolbar .history-days input:focus-visible { position: relative; z-index: 1; }
+.toolbar button.danger:not(:disabled) { color: var(--red); }
+.toolbar button.danger .icon { margin-left: -2px; }
+
+/* ---------- the Data page ---------- */
+.data-page { padding-top: calc(1px + var(--gap-overlap)); max-width: 1300px; }
+.data-page .hint { max-width: 900px; line-height: 1.45; }
+/* The table is not the first thing on the page: its header stays in the flow. */
+.data-table .row.header { position: relative; top: auto; z-index: 1; }
+.data-table .data-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.data-table .row .actions .row-link {
+  flex: 0 0 auto; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: var(--radius); color: var(--fg-muted);
+}
+.data-table .row .actions .row-link:hover { background: var(--bg-hover); color: var(--fg); }
+.data-table .row .actions .row-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.data-table > .empty { border-top: 1px solid var(--border); }
+
+/* The dialog that deletes: one choice per line, the date boxes in the line. */
+.del-form { display: flex; flex-direction: column; gap: 10px; }
+.del-option { align-items: baseline; line-height: 1.9; }
+.del-option input[type="radio"] { flex: 0 0 auto; align-self: center; }
+.del-option input[type="date"] { padding: 1px 6px; }
+.del-form .hint.notice { margin: 4px 0 0; }
+
+@media print {
+  .map-page, .history-page { height: auto; }
+  .fix-scroll { overflow: visible; }
+}

@@ -1,40 +1,74 @@
-# systemd unit for the tracker location tracker.
-# Installed by deploy/install.sh to /etc/systemd/system/tracker.service.
+# systemd unit for Tracker (where everyone is), an app behind the Burrow
+# portal. Installed by deploy/install.sh to /etc/systemd/system/tracker.service.
 #
 # Configuration lives in /etc/tracker/tracker.env (see tracker.env.example);
 # the Environment= lines below are the defaults when that file is absent or
 # does not set a variable.
+#
+# One service, two listeners over the one database:
+#   - TRACKER_ADDR, a TCP port: the API the phones report to and read from.
+#     Plain HTTP with no login, for the private network (the VPN), as it has
+#     been since 0.1. It reads and adds, never deletes, and serves no pages.
+#     The phones never go through the portal.
+#   - TRACKER_WEB_ADDR, a unix socket: the web UI (the map, the history and
+#     deleting it), behind the Burrow portal, which does the HTTPS and the
+#     logging in and passes each request on over this socket.
 
 [Unit]
 Description=Tracker location tracker
-After=network-online.target
-Wants=network-online.target
+# The portal is the web UI's only way in, but the tracker runs without it,
+# and the phones never go through it: Wants, not Requires, so a restart of
+# the portal (an update, a newly registered app) leaves the tracker running.
+After=network-online.target postgresql.service burrow.service
+Wants=network-online.target postgresql.service burrow.service
 
 [Service]
 Type=simple
 User=tracker
 Group=tracker
 
-# Defaults; values in the EnvironmentFile override these.
-Environment=TRACKER_ADDR=0.0.0.0:8081
-Environment=TRACKER_DB=/var/lib/tracker/tracker.db
+# Defaults; values in the EnvironmentFile override these. The phones' port is
+# on every address (IPv4 and IPv6); 0.1's unit had 0.0.0.0:8081, the same
+# port. The database URL connects over PostgreSQL's local socket as the role
+# named like the service user (peer authentication: no password anywhere),
+# to Burrow's database, in which Tracker's tables are the schema "tracker".
+Environment=TRACKER_ADDR=:8081
+Environment=TRACKER_WEB_ADDR=unix:/run/tracker/tracker.sock
+Environment=TRACKER_DATABASE_URL=postgres:///burrow?host=/var/run/postgresql
+Environment=TRACKER_SCHEMA=tracker
 EnvironmentFile=-/etc/tracker/tracker.env
 
 ExecStart=/usr/local/bin/tracker
 
-# /var/lib/tracker is created and chowned to tracker:tracker by systemd and
-# stays writable despite ProtectSystem=strict. The SQLite file plus its -wal
-# and -shm companions live there.
-StateDirectory=tracker
-StateDirectoryMode=0750
-WorkingDirectory=/var/lib/tracker
+# The web UI's socket directory: /run/tracker, made when the service starts
+# and removed when it stops. Only the service's user and group can enter it,
+# and the socket in it (mode 0660) is for them alone too. The portal's user
+# (burrow) is a member of the group tracker (deploy/install.sh adds it), so
+# the portal, and nothing else on the machine, can connect: that is what
+# makes its word on who is logged in good.
+RuntimeDirectory=tracker
+RuntimeDirectoryMode=0750
+
+# All data lives in PostgreSQL; the one thing the service writes to disk is
+# a dump of its schema before an upgrade migrates it, kept in
+# /var/lib/tracker/backups (in the state directory below). On a machine that
+# ran Tracker 0.1, its SQLite file is in that directory too, left where it
+# was: 0.2 does not open it.
+WorkingDirectory=/
 UMask=0077
+StateDirectory=tracker
+StateDirectoryMode=0700
 
 Restart=on-failure
 RestartSec=2s
 
-# Hardening. The service needs nothing beyond: listen on a TCP port, read its
-# own binary, and read/write the state directory.
+# Hardening. The service needs nothing beyond: listen on its TCP port (the
+# phones) and on its unix socket (the portal), talk to PostgreSQL over its
+# unix socket, read its own binary and pg_dump, and write its state and
+# runtime directories. It makes no outbound connections: the map's tiles are
+# fetched by the browser, not by the service. (AF_INET and AF_INET6 are for
+# the phones' port, and would serve a database on another host too, should
+# TRACKER_DATABASE_URL ever point at one.)
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -48,18 +82,17 @@ ProtectClock=true
 ProtectHostname=true
 ProtectProc=invisible
 ProcSubset=pid
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
-MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 CapabilityBoundingSet=
-# To listen on a privileged port (e.g. TRACKER_ADDR=0.0.0.0:80) replace the
-# line above with:
+# To have the phones' API on a privileged port (e.g. TRACKER_ADDR=:80)
+# replace the line above with:
 #   CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE
 

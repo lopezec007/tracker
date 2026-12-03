@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Tracker</title>
+  <!-- Everything is linked relatively: the page is the same at / (the web UI
+       alone on a port, in development) and under /tracker/ (behind the Burrow
+       portal). _ui/ is Burrow's shared front end; vendor/leaflet is the map
+       library; the rest is the tracker's own. -->
+  <link rel="stylesheet" href="_ui/css/tokens.css">
+  <link rel="stylesheet" href="_ui/css/base.css">
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="css/tracker.css">
+  <!-- The icon is a map pin (as is the one beside the name in the title bar): white on the app's red here. -->
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23c8324b'/><path d='M8 13.6s4.1-3.9 4.1-7.1a4.1 4.1 0 10-8.2 0c0 3.2 4.1 7.1 4.1 7.1z' fill='white'/><circle cx='8' cy='6.5' r='1.6' fill='%23c8324b'/></svg>">
+</head>
+<body>
+  <!-- The shell (_ui/js/shell.js) fills the title bar. -->
+  <header class="topbar" id="topbar"></header>
+  <main id="main"></main>
+  <div id="toast" class="toast" hidden></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
