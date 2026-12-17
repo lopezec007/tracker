@@ -230,8 +230,8 @@ How it fits in:
   binary, with the map library (Leaflet) vendored.
 
 # Database
-Since 0.2.0 the tracker is built on Burrow 0.5.0 and keeps its data where
-Burrow's other apps keep theirs:
+Since 0.2.0 the tracker is built on Burrow (0.5.0 then, 0.7.1 since 0.3.1)
+and keeps its data where Burrow's other apps keep theirs:
 - In the portal's PostgreSQL database (`burrow`), in a new schema `Tracker`
   owned by a database role of the same name, reached over the local socket
   with the search path `tracker, core`. Burrow must therefore be installed

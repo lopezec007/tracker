@@ -5,6 +5,13 @@ shows these entries when a release is installed, so every release adds its
 own: a `## X.Y.Z (date)` line, then `### Changed` and `### Fixed` with one
 plain line per bullet.
 
+## 0.3.1 (2026-12-16)
+
+### Changed
+- Tracker is built on Burrow 0.7.1: its title bar is the fixed frame above the page that every app now has, and only the page under it scrolls.
+- A page's controls sit beside the page links when they fit on one line, and otherwise get a line of their own; the Map and History pages take exactly the room that leaves.
+- Page Up, Page Down, Home, End, Space and the arrow keys scroll the page wherever the focus is.
+
 ## 0.3.0 (2026-12-03)
 
 ### Changed

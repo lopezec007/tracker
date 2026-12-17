@@ -63,6 +63,21 @@ export async function fixesOf(testInfo, id, query = '') {
   return data;
 }
 
+/**
+ * A page that is as tall as the window leaves (the Map, History): `selector`
+ * starts at the gap under the title bar and ends at the gap above the
+ * window's bottom edge, and <main>, the one thing Burrow's frame lets scroll,
+ * has nothing to scroll to.
+ */
+export async function expectFillsFrame(page, selector) {
+  await expect.poll(() => page.evaluate((sel) => {
+    const main = document.querySelector('main'), box = document.querySelector(sel);
+    const m = main.getBoundingClientRect(), b = box.getBoundingClientRect();
+    const gap = parseFloat(getComputedStyle(main).paddingTop);
+    return { above: b.top - m.top - gap, below: m.bottom - b.bottom - gap, hidden: main.scrollHeight - main.clientHeight, underMain: window.innerHeight - m.bottom };
+  }, selector)).toEqual({ above: 0, below: 0, hidden: 0, underMain: 0 });
+}
+
 const p2 = (n) => String(n).padStart(2, '0');
 /** The local day `back` days ago as "YYYY-MM-DD" (what a date box holds). */
 export function day(back = 0) {

@@ -4,15 +4,11 @@
    dialogs) is Burrow's (_ui/css/base.css) and is not redefined here. */
 
 /* ---------- a page that fills the window ----------
-   The Map and History pages do not scroll: they are as tall as the window
-   leaves under the title bar. The wrapper starts below the strip that fills
-   the gap under the title bar (base.css, main::before), which would
-   otherwise paint over its top edge. */
-.map-page, .history-page {
-  height: calc(100vh - var(--topbar-h, 49px) - 2 * var(--page-gap));
-  height: calc(100dvh - var(--topbar-h, 49px) - 2 * var(--page-gap));
-  min-height: 360px; padding-top: calc(1px + var(--gap-overlap));
-}
+   The Map and History pages do not scroll: they are as tall as <main>, the
+   room Burrow's frame leaves under the title bar (base.css), inside its
+   padding. In a window too short for them they keep a least height, and
+   <main> scrolls. */
+.map-page, .history-page { height: 100%; min-height: 360px; }
 
 /* ---------- the map ----------
    z-index 0 makes the map a stacking context of its own: Leaflet numbers its
@@ -117,6 +113,9 @@
 .fix-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .fix-table { border: none; border-radius: 0; }
 .fix-table .row.header { top: 0; z-index: 2; min-height: 32px; }
+/* (Nothing shows above the band in this box: no cover for the gap over it,
+   which would only make the box wider than its rows.) */
+.fix-table .row.header::after { display: none; }
 .fix-table .row.header::before { inset: 0 0 -1px 0; border-width: 0 0 1px; border-radius: 0; }
 .fix-body { position: relative; }
 .fix-row { position: absolute; left: 0; right: 0; height: 30px; min-height: 30px; border-top: none; border-bottom: 1px solid var(--border); cursor: pointer; }
@@ -138,10 +137,10 @@
 .toolbar button.danger .icon { margin-left: -2px; }
 
 /* ---------- the Data page ---------- */
-.data-page { padding-top: calc(1px + var(--gap-overlap)); max-width: 1300px; }
+/* (The table is not the first thing on the page: its header stays in the
+   flow, Burrow's .static-header.) */
+.data-page { max-width: 1300px; }
 .data-page .hint { max-width: 900px; line-height: 1.45; }
-/* The table is not the first thing on the page: its header stays in the flow. */
-.data-table .row.header { position: relative; top: auto; z-index: 1; }
 .data-table .data-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .data-table .row .actions .row-link {
   flex: 0 0 auto; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;

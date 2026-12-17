@@ -1,5 +1,5 @@
 // The Map page: where every entity is now.
-import { test, expect, api, installation } from './helpers.js';
+import { test, expect, api, installation, expectFillsFrame } from './helpers.js';
 
 test('the title bar is the shared one, with the tracker\'s pages', async ({ page }) => {
   await page.goto('/');
@@ -11,6 +11,16 @@ test('the title bar is the shared one, with the tracker\'s pages', async ({ page
   // No portal here: the user is the development one the server made up.
   await expect(page.locator('#user-menu')).toHaveText('Alex');
   await expect(page).toHaveTitle('Map · Tracker');
+});
+
+test('the page is as tall as the window leaves under the title bar, at any width', async ({ page }) => {
+  await page.goto('/#/map');
+  await expect(page.locator('.entity-item')).toHaveCount(4);
+  await expectFillsFrame(page, '.map-page');
+  // Narrow: the page's controls have a line of their own in the title bar, and the list is under the map.
+  await page.setViewportSize({ width: 400, height: 700 });
+  await expect(page.locator('#topbar')).toHaveClass(/stacked/);
+  await expectFillsFrame(page, '.map-page');
 });
 
 test('every entity is listed and, when it has a position, on the map', async ({ page, tiles }) => {

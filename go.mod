@@ -4,7 +4,7 @@ go 1.26.6
 
 require (
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/lopezec007/burrow v0.5.0
+	github.com/lopezec007/burrow v0.7.1
 	modernc.org/sqlite v1.60.1
 )
 

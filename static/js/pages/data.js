@@ -17,7 +17,7 @@ export async function mount(ctx) {
   let entities = [];
   let stats = new Map(); // entity id -> {fixes, first_received_at, last_received_at}
 
-  const table = el('div', { class: 'table data-table', id: 'data-table', role: 'table', 'aria-label': 'Entities' });
+  const table = el('div', { class: 'table static-header data-table', id: 'data-table', role: 'table', 'aria-label': 'Entities' });
   table.style.setProperty('--cols', COLS);
   const note = el('p', { class: 'hint' },
     'Everything the server has recorded, by entity. The owner is the user of the portal whose it is: for information ',

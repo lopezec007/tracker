@@ -1,6 +1,6 @@
 // The History page: one entity's fixes on the map and in the table, and
 // deleting the ones selected.
-import { test, expect, api, fixesOf, stats, day, midnight, num } from './helpers.js';
+import { test, expect, api, fixesOf, stats, day, midnight, num, expectFillsFrame } from './helpers.js';
 
 const rows = (page) => page.locator('.fix-row');
 const summary = (page) => page.locator('#history-summary');
@@ -24,6 +24,23 @@ test('all of an entity\'s history: the count is the server\'s, the newest first'
   await page.locator('#fix-scroll').evaluate((s) => { s.scrollTop = s.scrollHeight; });
   await expect(rows(page).last()).toHaveAttribute('data-id', String(oldest.id));
   await expect(rows(page).last()).toBeInViewport();
+});
+
+test('the page is as tall as the window leaves, and the fixes scroll in their box under its header', async ({ page }) => {
+  await page.goto('/#/history?entity=phone-alex&range=7d');
+  await expect(rows(page).first()).toBeVisible();
+  await expectFillsFrame(page, '.history-page');
+  // The header band stays at the top of the box, and the box is no wider than its rows need.
+  const offset = () => page.locator('#fix-scroll').evaluate((s) => s.querySelector('.row.header').getBoundingClientRect().top - s.getBoundingClientRect().top);
+  const resting = await offset();
+  await page.locator('#fix-scroll').evaluate((s) => { s.scrollTop = 900; });
+  await expect(rows(page).first()).not.toHaveAttribute('style', /top: 0px/);
+  expect(await offset()).toBe(resting);
+  expect(await page.locator('#fix-scroll').evaluate((s) => s.scrollWidth - s.clientWidth)).toBe(0);
+  // Narrower, the controls take a line of their own in the title bar and the page gives up that much.
+  await page.setViewportSize({ width: 900, height: 700 });
+  await expect(page.locator('#topbar')).toHaveClass(/stacked/);
+  await expectFillsFrame(page, '.history-page');
 });
 
 test('the range: presets, days of one\'s own, and the address keeps it', async ({ page }, testInfo) => {
